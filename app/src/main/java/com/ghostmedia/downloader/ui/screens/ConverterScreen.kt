@@ -87,9 +87,10 @@ fun ConverterScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text(
-            text = "Built-in FFmpeg Audio Studio",
+            text = "FFmpeg Studio",
             style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurface
         )
         Text(
             text = "Extract or transcode audio tracks offline from any Mega, GoFile, or local video file.",
