@@ -22,6 +22,9 @@ import okhttp3.Request
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class DownloadProgressSnapshot(
@@ -31,22 +34,63 @@ data class DownloadProgressSnapshot(
     val chunks: List<ChunkSegment>
 )
 
+internal class ChunkHttpException(
+    val statusCode: Int,
+    val retryAfterMs: Long?,
+    message: String
+) : IOException(message) {
+    val isRateLimited: Boolean get() = statusCode == 429
+    val isRetryable: Boolean get() = statusCode == 429 || statusCode == 408 || statusCode >= 500
+}
+
 /**
  * IDM / Ghost-Downloader-3 inspired zero-merge multi-connection segmented downloader:
  * - Pre-allocates a single target file (`RandomAccessFile.setLength`).
  * - Multiple worker coroutines write directly to their byte offsets (zero post-download merge).
  * - Dynamic work-stealing splits the largest remaining active chunk when a worker finishes early.
+ * - Per-chunk isolated retries (exponential backoff 1s, 2s, 4s, 8s, 16s up to 5 retries) on
+ *   HTTP 429, unexpected end of stream, or network errors, respecting `Retry-After` and reducing
+ *   active worker concurrency on repeated 429 responses without failing healthy sibling chunks.
  * - Optional streaming AES-128-CTR decryption at arbitrary chunk offsets for Mega.nz files.
  */
 class SegmentedDownloadEngine(
-    private val httpClient: OkHttpClient
+    private val httpClient: OkHttpClient,
+    private val backoffDelayFn: suspend (Long) -> Unit = { ms -> delay(ms) }
 ) {
     companion object {
         const val MIN_SPLIT_BYTES = 512L * 1024L      // 512 KB minimum file size for splitting
         const val MIN_STEAL_BYTES = 512L * 1024L      // 512 KB minimum remaining to steal half
         const val BLOCK_ALIGN_BYTES = 4096L           // 4 KB aligned (also multiple of 16 for AES-CTR)
         const val BUFFER_SIZE = 64 * 1024             // 64 KB socket read buffer
+        const val MAX_CHUNK_RETRIES = 5
+        const val BASE_BACKOFF_MS = 1000L
         private const val PROGRESS_INTERVAL_MS = 400L
+
+        /**
+         * Computes exponential backoff (`1s, 2s, 4s, 8s, 16s`) for retry [attempt] (1-based),
+         * honoring [retryAfterMs] whenever it is larger.
+         */
+        fun computeBackoffMs(attempt: Int, retryAfterMs: Long? = null): Long {
+            val shift = (attempt - 1).coerceIn(0, 4)
+            val expMs = BASE_BACKOFF_MS shl shift
+            return maxOf(expMs, retryAfterMs ?: 0L)
+        }
+
+        /**
+         * Parses an HTTP `Retry-After` header (either integer seconds or RFC-1123 HTTP date).
+         */
+        fun parseRetryAfterMs(headerValue: String?, nowMs: Long = System.currentTimeMillis()): Long? {
+            val raw = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            raw.toLongOrNull()?.let { seconds ->
+                return (seconds * 1000L).coerceAtLeast(0L)
+            }
+            return runCatching {
+                val targetMs = ZonedDateTime.parse(raw, DateTimeFormatter.RFC_1123_DATE_TIME)
+                    .toInstant()
+                    .toEpochMilli()
+                (targetMs - nowMs).coerceAtLeast(0L)
+            }.getOrNull()
+        }
 
         /**
          * Creates initial byte-range segments aligned to [BLOCK_ALIGN_BYTES] for clean disk I/O
@@ -159,6 +203,10 @@ class SegmentedDownloadEngine(
         val chunkMutex = Mutex()
         val sessionBytes = AtomicLong(0L)
         val effectiveWorkers = threadCount.coerceIn(1, 16)
+        val maxAllowedWorkers = AtomicInteger(effectiveWorkers)
+        val rateLimitHits = AtomicInteger(0)
+        val deferredChunkIds = mutableSetOf<Int>()
+        val chunkErrors = mutableMapOf<Int, IOException>()
         val perWorkerLimitBps = if (speedLimitKbPerSec > 0) {
             (speedLimitKbPerSec * 1024L) / effectiveWorkers
         } else {
@@ -173,15 +221,21 @@ class SegmentedDownloadEngine(
             onProgress = onProgress
         )
 
+        var emittedFinal = false
         try {
-            val workerJobs = (0 until effectiveWorkers).map {
+            val workerJobs = (0 until effectiveWorkers).map { workerIdx ->
                 launch(Dispatchers.IO) {
                     runWorkerLoop(
+                        workerIndex = workerIdx,
                         directUrl = directUrl,
                         headers = headers,
                         outputFile = outputFile,
                         chunkMutex = chunkMutex,
                         chunkList = chunkList,
+                        deferredChunkIds = deferredChunkIds,
+                        chunkErrors = chunkErrors,
+                        maxAllowedWorkers = maxAllowedWorkers,
+                        rateLimitHits = rateLimitHits,
                         sessionBytes = sessionBytes,
                         megaKey = megaKey,
                         megaNonce = megaNonce,
@@ -191,7 +245,32 @@ class SegmentedDownloadEngine(
             }
             workerJobs.forEach { it.join() }
 
-            // Emit final 100% snapshot
+            // Solo recovery pass for any chunk(s) deferred after exhausting retries alongside siblings
+            val hasDeferred = chunkMutex.withLock { deferredChunkIds.isNotEmpty() }
+            if (hasDeferred) {
+                chunkMutex.withLock { deferredChunkIds.clear() }
+                maxAllowedWorkers.set(1)
+                withContext(Dispatchers.IO) {
+                    runWorkerLoop(
+                        workerIndex = 0,
+                        directUrl = directUrl,
+                        headers = headers,
+                        outputFile = outputFile,
+                        chunkMutex = chunkMutex,
+                        chunkList = chunkList,
+                        deferredChunkIds = deferredChunkIds,
+                        chunkErrors = chunkErrors,
+                        maxAllowedWorkers = maxAllowedWorkers,
+                        rateLimitHits = rateLimitHits,
+                        sessionBytes = sessionBytes,
+                        megaKey = megaKey,
+                        megaNonce = megaNonce,
+                        perWorkerLimitBps = perWorkerLimitBps
+                    )
+                }
+            }
+
+            // Emit latest snapshot (persists all completed chunk progress even if one chunk failed)
             val finalSnapshot = chunkMutex.withLock {
                 val downloaded = chunkList.sumOf { it.downloadedBytes }
                 DownloadProgressSnapshot(
@@ -202,25 +281,64 @@ class SegmentedDownloadEngine(
                 )
             }
             onProgress(finalSnapshot)
+            emittedFinal = true
+
+            val firstUnresolvedError = chunkMutex.withLock {
+                val incompleteId = chunkList.firstOrNull { !it.isComplete }?.id
+                if (incompleteId != null) {
+                    chunkErrors[incompleteId] ?: IOException("Chunk $incompleteId did not finish")
+                } else {
+                    null
+                }
+            }
+            if (firstUnresolvedError != null) {
+                throw firstUnresolvedError
+            }
         } finally {
             monitorJob.cancel()
+            if (!emittedFinal) {
+                withContext(NonCancellable) {
+                    val snapshot = chunkMutex.withLock {
+                        val downloaded = chunkList.sumOf { it.downloadedBytes }
+                        DownloadProgressSnapshot(
+                            downloadedBytes = downloaded,
+                            totalBytes = totalBytes,
+                            speedBytesPerSec = 0L,
+                            chunks = chunkList.map { it.copy(active = false) }
+                        )
+                    }
+                    onProgress(snapshot)
+                }
+            }
         }
     }
 
     private suspend fun runWorkerLoop(
+        workerIndex: Int,
         directUrl: String,
         headers: Map<String, String>,
         outputFile: File,
         chunkMutex: Mutex,
         chunkList: MutableList<ChunkSegment>,
+        deferredChunkIds: MutableSet<Int>,
+        chunkErrors: MutableMap<Int, IOException>,
+        maxAllowedWorkers: AtomicInteger,
+        rateLimitHits: AtomicInteger,
         sessionBytes: AtomicLong,
         megaKey: ByteArray?,
         megaNonce: ByteArray?,
         perWorkerLimitBps: Long
     ) {
         while (true) {
+            // Respect dynamic concurrency reduction triggered by repeated HTTP 429s
+            if (workerIndex >= maxAllowedWorkers.get()) {
+                return
+            }
+
             val assigned = chunkMutex.withLock {
-                val idleIndex = chunkList.indexOfFirst { !it.isComplete && !it.active }
+                val idleIndex = chunkList.indexOfFirst {
+                    !it.isComplete && !it.active && it.id !in deferredChunkIds
+                }
                 if (idleIndex >= 0) {
                     val c = chunkList[idleIndex].copy(active = true)
                     chunkList[idleIndex] = c
@@ -231,35 +349,22 @@ class SegmentedDownloadEngine(
             } ?: break
 
             try {
-                var attempt = 0
-                val maxRetries = 3
-                while (true) {
-                    try {
-                        val currentState = chunkMutex.withLock {
-                            chunkList.firstOrNull { it.id == assigned.id } ?: assigned
-                        }
-                        if (currentState.isComplete) break
-                        downloadChunk(
-                            directUrl = directUrl,
-                            headers = headers,
-                            outputFile = outputFile,
-                            initialChunk = currentState,
-                            chunkMutex = chunkMutex,
-                            chunkList = chunkList,
-                            sessionBytes = sessionBytes,
-                            megaKey = megaKey,
-                            megaNonce = megaNonce,
-                            perWorkerLimitBps = perWorkerLimitBps
-                        )
-                        break
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (ioe: IOException) {
-                        attempt++
-                        if (attempt > maxRetries) throw ioe
-                        delay(800L * attempt)
-                    }
-                }
+                downloadChunkWithRetry(
+                    directUrl = directUrl,
+                    headers = headers,
+                    outputFile = outputFile,
+                    assigned = assigned,
+                    chunkMutex = chunkMutex,
+                    chunkList = chunkList,
+                    deferredChunkIds = deferredChunkIds,
+                    chunkErrors = chunkErrors,
+                    maxAllowedWorkers = maxAllowedWorkers,
+                    rateLimitHits = rateLimitHits,
+                    sessionBytes = sessionBytes,
+                    megaKey = megaKey,
+                    megaNonce = megaNonce,
+                    perWorkerLimitBps = perWorkerLimitBps
+                )
             } finally {
                 withContext(NonCancellable) {
                     chunkMutex.withLock {
@@ -269,6 +374,76 @@ class SegmentedDownloadEngine(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private suspend fun downloadChunkWithRetry(
+        directUrl: String,
+        headers: Map<String, String>,
+        outputFile: File,
+        assigned: ChunkSegment,
+        chunkMutex: Mutex,
+        chunkList: MutableList<ChunkSegment>,
+        deferredChunkIds: MutableSet<Int>,
+        chunkErrors: MutableMap<Int, IOException>,
+        maxAllowedWorkers: AtomicInteger,
+        rateLimitHits: AtomicInteger,
+        sessionBytes: AtomicLong,
+        megaKey: ByteArray?,
+        megaNonce: ByteArray?,
+        perWorkerLimitBps: Long
+    ) {
+        var attempt = 0
+        while (true) {
+            try {
+                val currentState = chunkMutex.withLock {
+                    chunkList.firstOrNull { it.id == assigned.id } ?: assigned
+                }
+                if (currentState.isComplete) {
+                    chunkMutex.withLock { chunkErrors.remove(assigned.id) }
+                    return
+                }
+                downloadChunk(
+                    directUrl = directUrl,
+                    headers = headers,
+                    outputFile = outputFile,
+                    initialChunk = currentState,
+                    chunkMutex = chunkMutex,
+                    chunkList = chunkList,
+                    sessionBytes = sessionBytes,
+                    megaKey = megaKey,
+                    megaNonce = megaNonce,
+                    perWorkerLimitBps = perWorkerLimitBps
+                )
+                chunkMutex.withLock { chunkErrors.remove(assigned.id) }
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ioe: IOException) {
+                val isNonRetryableHttp = ioe is ChunkHttpException && !ioe.isRetryable
+                if (ioe is ChunkHttpException && ioe.isRateLimited) {
+                    val hits = rateLimitHits.incrementAndGet()
+                    if (hits >= 2) {
+                        maxAllowedWorkers.updateAndGet { cur ->
+                            if (cur > 1) (cur / 2).coerceAtLeast(1) else 1
+                        }
+                    }
+                }
+
+                attempt++
+                if (isNonRetryableHttp || attempt > MAX_CHUNK_RETRIES) {
+                    // Defer this bad chunk instead of throwing and cancelling healthy sibling chunks
+                    chunkMutex.withLock {
+                        deferredChunkIds.add(assigned.id)
+                        chunkErrors[assigned.id] = ioe
+                    }
+                    return
+                }
+
+                val retryAfterMs = (ioe as? ChunkHttpException)?.retryAfterMs
+                val waitMs = computeBackoffMs(attempt, retryAfterMs)
+                backoffDelayFn(waitMs)
             }
         }
     }
@@ -306,7 +481,12 @@ class SegmentedDownloadEngine(
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 206) {
-                    throw IOException("HTTP ${resp.code} on chunk ${initialChunk.id}")
+                    val retryAfterMs = parseRetryAfterMs(resp.header("Retry-After"))
+                    throw ChunkHttpException(
+                        statusCode = resp.code,
+                        retryAfterMs = retryAfterMs,
+                        message = "HTTP ${resp.code} on chunk ${initialChunk.id}"
+                    )
                 }
                 val stream = resp.body?.byteStream()
                     ?: throw IOException("Empty body on chunk ${initialChunk.id}")
@@ -355,6 +535,16 @@ class SegmentedDownloadEngine(
                         }
                     }
                 }
+
+                // Detect premature EOF ("unexpected end of stream") before the chunk's endByte
+                val finalEnd = chunkMutex.withLock {
+                    chunkList.firstOrNull { it.id == initialChunk.id }?.endByte ?: initialChunk.endByte
+                }
+                if (cursor <= finalEnd) {
+                    throw IOException(
+                        "Unexpected end of stream on chunk ${initialChunk.id} at offset $cursor (expected end $finalEnd)"
+                    )
+                }
             }
         } catch (ce: CancellationException) {
             call.cancel()
@@ -365,6 +555,42 @@ class SegmentedDownloadEngine(
     }
 
     private suspend fun downloadSingleStream(
+        directUrl: String,
+        headers: Map<String, String>,
+        outputFile: File,
+        knownTotalBytes: Long,
+        megaKey: ByteArray?,
+        megaNonce: ByteArray?,
+        speedLimitKbPerSec: Int,
+        onProgress: suspend (DownloadProgressSnapshot) -> Unit
+    ) {
+        var attempt = 0
+        while (true) {
+            try {
+                executeSingleStreamAttempt(
+                    directUrl = directUrl,
+                    headers = headers,
+                    outputFile = outputFile,
+                    knownTotalBytes = knownTotalBytes,
+                    megaKey = megaKey,
+                    megaNonce = megaNonce,
+                    speedLimitKbPerSec = speedLimitKbPerSec,
+                    onProgress = onProgress
+                )
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ioe: IOException) {
+                val isNonRetryable = ioe is ChunkHttpException && !ioe.isRetryable
+                attempt++
+                if (isNonRetryable || attempt > MAX_CHUNK_RETRIES) throw ioe
+                val retryAfterMs = (ioe as? ChunkHttpException)?.retryAfterMs
+                backoffDelayFn(computeBackoffMs(attempt, retryAfterMs))
+            }
+        }
+    }
+
+    private suspend fun executeSingleStreamAttempt(
         directUrl: String,
         headers: Map<String, String>,
         outputFile: File,
@@ -393,7 +619,12 @@ class SegmentedDownloadEngine(
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw IOException("HTTP ${resp.code} while downloading")
+                    val retryAfterMs = parseRetryAfterMs(resp.header("Retry-After"))
+                    throw ChunkHttpException(
+                        statusCode = resp.code,
+                        retryAfterMs = retryAfterMs,
+                        message = "HTTP ${resp.code} while downloading"
+                    )
                 }
                 val total = knownTotalBytes.takeIf { it > 0L }
                     ?: resp.header("Content-Length")?.toLongOrNull()
@@ -446,6 +677,10 @@ class SegmentedDownloadEngine(
                             }
                         }
                     }
+                }
+
+                if (total > 0L && downloaded < total) {
+                    throw IOException("Unexpected end of stream: received $downloaded of $total bytes")
                 }
 
                 val finalChunk = if (total > 0L) {

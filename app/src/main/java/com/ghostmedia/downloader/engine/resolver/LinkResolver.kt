@@ -3,6 +3,10 @@ package com.ghostmedia.downloader.engine.resolver
 import com.ghostmedia.downloader.data.model.DownloadCategory
 import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.settings.AppSettings
+import com.ghostmedia.downloader.engine.FailureCategory
+import com.ghostmedia.downloader.engine.LinkResolutionException
+import com.ghostmedia.downloader.engine.download.ChunkHttpException
+import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -77,9 +81,20 @@ class LinkResolver(
      */
     internal fun resolveMega(url: String, userAgent: String): ResolvedMedia {
         val parsed = parseMegaUrl(url)
-            ?: throw IOException("Unsupported Mega URL format. Expected https://mega.nz/file/<id>#<key>")
+            ?: throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "Mega",
+                "Unsupported Mega URL format. Expected https://mega.nz/file/<id>#<key>"
+            )
 
-        val fileKey = MegaCrypto.parseFileKey(parsed.key)
+        val fileKey = runCatching { MegaCrypto.parseFileKey(parsed.key) }.getOrElse { err ->
+            throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "Mega",
+                err.message ?: "Invalid Mega decryption key in URL",
+                err
+            )
+        }
         val payload = """[{"a":"g","g":1,"p":"${parsed.fileId}"}]"""
         val request = Request.Builder()
             .url("https://g.api.mega.nz/cs?id=1")
@@ -88,10 +103,21 @@ class LinkResolver(
             .build()
 
         val bodyText = httpClient.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Mega API returned HTTP ${resp.code}")
+            if (resp.code == 429) {
+                throw LinkResolutionException(FailureCategory.RATE_LIMITED, "Mega", "Mega API rate-limited (HTTP 429)")
             }
-            resp.body?.string() ?: throw IOException("Empty Mega API response")
+            if (!resp.isSuccessful) {
+                throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "Mega",
+                    "Mega API returned HTTP ${resp.code}"
+                )
+            }
+            resp.body?.string() ?: throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "Mega",
+                "Empty Mega API response"
+            )
         }
 
         val root = json.parseToJsonElement(bodyText)
@@ -100,10 +126,14 @@ class LinkResolver(
             if (first is JsonObject) {
                 val errCode = first["e"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
                 if (errCode != null && errCode < 0) {
-                    throw IOException("Mega error code $errCode (${describeMegaError(errCode)})")
+                    throw megaErrorToException(errCode)
                 }
                 val directUrl = first["g"]?.jsonPrimitive?.contentOrNull
-                    ?: throw IOException("Mega did not return a download URL")
+                    ?: throw LinkResolutionException(
+                        FailureCategory.RESOLVER_FAILED,
+                        "Mega",
+                        "Mega did not return a download URL"
+                    )
                 val size = first["s"]?.jsonPrimitive?.longOrNull ?: -1L
                 val attrB64 = first["at"]?.jsonPrimitive?.contentOrNull
                 val fileName = attrB64?.let { MegaCrypto.decryptFileName(it, fileKey.aesKey) }
@@ -125,11 +155,28 @@ class LinkResolver(
             } else {
                 val errCode = first.jsonPrimitive.contentOrNull?.toIntOrNull()
                 if (errCode != null && errCode < 0) {
-                    throw IOException("Mega error code $errCode (${describeMegaError(errCode)})")
+                    throw megaErrorToException(errCode)
                 }
             }
         }
-        throw IOException("Unexpected Mega API response: $bodyText")
+        throw LinkResolutionException(
+            FailureCategory.RESOLVER_FAILED,
+            "Mega",
+            "Unexpected Mega API response"
+        )
+    }
+
+    private fun megaErrorToException(errCode: Int): LinkResolutionException {
+        val category = when (errCode) {
+            -9 -> FailureCategory.FILE_NOT_FOUND
+            -17 -> FailureCategory.RATE_LIMITED
+            else -> FailureCategory.RESOLVER_FAILED
+        }
+        return LinkResolutionException(
+            category = category,
+            sourceLabel = "Mega",
+            message = "Mega API error $errCode (${describeMegaError(errCode)})"
+        )
     }
 
     /**
@@ -141,7 +188,11 @@ class LinkResolver(
         userAgent: String
     ): List<ResolvedMedia> {
         val contentId = extractGoFileContentId(url)
-            ?: throw IOException("Could not extract GoFile content ID from URL")
+            ?: throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "GoFile",
+                "Could not extract GoFile content ID from URL"
+            )
 
         val token = createGoFileGuestToken(userAgent)
 
@@ -163,10 +214,22 @@ class LinkResolver(
             .build()
 
         val bodyText = httpClient.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("GoFile API returned HTTP ${resp.code}")
+            when (resp.code) {
+                404 -> throw LinkResolutionException(FailureCategory.FILE_NOT_FOUND, "GoFile", "GoFile link not found (HTTP 404)")
+                429 -> throw LinkResolutionException(FailureCategory.RATE_LIMITED, "GoFile", "GoFile API rate-limited (HTTP 429)")
             }
-            resp.body?.string() ?: throw IOException("Empty GoFile API response")
+            if (!resp.isSuccessful) {
+                throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "GoFile",
+                    "GoFile API returned HTTP ${resp.code}"
+                )
+            }
+            resp.body?.string() ?: throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "GoFile",
+                "Empty GoFile API response"
+            )
         }
 
         return parseGoFileContentResponse(
@@ -186,11 +249,16 @@ class LinkResolver(
         val root = json.parseToJsonElement(bodyText).jsonObject
         val status = root["status"]?.jsonPrimitive?.contentOrNull
         if (status != "ok") {
-            throw IOException("GoFile error status: ${status ?: "unknown"}")
+            val cat = if (status?.contains("notFound", ignoreCase = true) == true) {
+                FailureCategory.FILE_NOT_FOUND
+            } else {
+                FailureCategory.RESOLVER_FAILED
+            }
+            throw LinkResolutionException(cat, "GoFile", "GoFile error status: ${status ?: "unknown"}")
         }
 
         val data = root["data"]?.jsonObject
-            ?: throw IOException("GoFile response missing data object")
+            ?: throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "GoFile", "GoFile response missing data object")
 
         val results = mutableListOf<ResolvedMedia>()
         val headers = mapOf(
@@ -229,7 +297,11 @@ class LinkResolver(
         }
 
         if (results.isEmpty()) {
-            throw IOException("No downloadable files found in GoFile link (folder may require a password or be empty)")
+            throw LinkResolutionException(
+                FailureCategory.FILE_NOT_FOUND,
+                "GoFile",
+                "No downloadable files found in GoFile link (folder may require a password or be empty)"
+            )
         }
         return results
     }
@@ -242,19 +314,34 @@ class LinkResolver(
             .build()
 
         val bodyText = httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("GoFile account creation failed: HTTP ${resp.code}")
+            if (resp.code == 429) {
+                throw LinkResolutionException(FailureCategory.RATE_LIMITED, "GoFile", "GoFile token API rate-limited (HTTP 429)")
             }
-            resp.body?.string() ?: throw IOException("Empty GoFile account response")
+            if (!resp.isSuccessful) {
+                throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "GoFile",
+                    "GoFile account creation failed: HTTP ${resp.code}"
+                )
+            }
+            resp.body?.string() ?: throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "GoFile",
+                "Empty GoFile account response"
+            )
         }
 
         val root = json.parseToJsonElement(bodyText).jsonObject
         val status = root["status"]?.jsonPrimitive?.contentOrNull
         if (status != "ok") {
-            throw IOException("GoFile guest token failed: ${status ?: "unknown"}")
+            throw LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "GoFile",
+                "GoFile guest token failed: ${status ?: "unknown"}"
+            )
         }
         return root["data"]?.jsonObject?.get("token")?.jsonPrimitive?.contentOrNull
-            ?: throw IOException("GoFile response missing guest token")
+            ?: throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "GoFile", "GoFile response missing guest token")
     }
 
     /**
@@ -305,6 +392,14 @@ class LinkResolver(
 
             httpClient.newCall(probeReq).execute().use { resp ->
                 finalUrl = resp.request.url.toString()
+                if (!resp.isSuccessful && resp.code != 206) {
+                    val retryAfterMs = SegmentedDownloadEngine.parseRetryAfterMs(resp.header("Retry-After"))
+                    throw ChunkHttpException(
+                        statusCode = resp.code,
+                        retryAfterMs = retryAfterMs,
+                        message = "HTTP ${resp.code} while probing URL"
+                    )
+                }
                 if (resp.code == 206) {
                     acceptRanges = true
                     val cr = resp.header("Content-Range") // e.g. bytes 0-0/123456

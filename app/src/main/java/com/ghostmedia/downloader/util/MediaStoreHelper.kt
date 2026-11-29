@@ -1,5 +1,6 @@
 package com.ghostmedia.downloader.util
 
+import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.ghostmedia.downloader.data.model.DownloadCategory
 import java.io.File
@@ -197,6 +199,49 @@ object MediaStoreHelper {
         }
         runCatching {
             context.startActivity(Intent.createChooser(intent, "Open with"))
+        }
+    }
+
+    fun openContainingFolder(context: Context, file: File) {
+        val folder = file.parentFile ?: return
+        if (!folder.exists()) return
+
+        val storageRoot = runCatching { Environment.getExternalStorageDirectory().canonicalPath }.getOrNull()
+        val folderPath = runCatching { folder.canonicalPath }.getOrDefault(folder.absolutePath)
+
+        // 1) Try opening the exact directory via Android's DocumentsUI / Files app
+        if (storageRoot != null && folderPath.startsWith("$storageRoot/")) {
+            val relPath = folderPath.removePrefix("$storageRoot/")
+            val docUri = DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:$relPath"
+            )
+            val docIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(docIntent) }.isSuccess) return
+        }
+
+        // 2) Try third-party file manager directory intent via FileProvider
+        val folderUri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", folder)
+        }.getOrNull()
+        if (folderUri != null) {
+            val resourceIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(folderUri, "resource/folder")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(resourceIntent) }.isSuccess) return
+        }
+
+        // 3) Fallback to system Downloads viewer + path toast
+        Toast.makeText(context, "Saved in: ${folder.absolutePath}", Toast.LENGTH_LONG).show()
+        runCatching {
+            val downloadsIntent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(downloadsIntent)
         }
     }
 

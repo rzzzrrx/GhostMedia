@@ -10,7 +10,9 @@ import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.data.model.DownloadStatus
 import com.ghostmedia.downloader.data.model.MediaProbeInfo
+import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.settings.SettingsRepository
+import com.ghostmedia.downloader.engine.download.ChunkHttpException
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
@@ -22,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -156,7 +159,7 @@ class DownloadOrchestrator(
                 dao.upsert(
                     placeholder.copy(
                         status = DownloadStatus.FAILED,
-                        errorMessage = e.message ?: "Failed to resolve URL"
+                        errorMessage = DownloadErrorFormatter.format(e).toDisplayMessage()
                     )
                 )
             }
@@ -165,7 +168,7 @@ class DownloadOrchestrator(
 
     fun pauseDownload(taskId: String) {
         scope.launch {
-            activeJobs.remove(taskId)?.cancel()
+            activeJobs.remove(taskId)?.cancelAndJoin()
             val task = dao.getById(taskId) ?: return@launch
             if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED) {
                 dao.update(
@@ -183,9 +186,15 @@ class DownloadOrchestrator(
         scope.launch {
             val task = dao.getById(taskId) ?: return@launch
             if (task.status == DownloadStatus.PAUSED || task.status == DownloadStatus.FAILED) {
+                val err = task.errorMessage.orEmpty()
+                val shouldRefreshLink = task.sourceType != SourceType.DIRECT &&
+                    (err.contains("expired", ignoreCase = true) ||
+                        err.contains("HTTP 403") ||
+                        err.contains("HTTP 410"))
                 dao.update(
                     task.copy(
                         status = DownloadStatus.QUEUED,
+                        resolvedUrl = if (shouldRefreshLink) null else task.resolvedUrl,
                         errorMessage = null
                     )
                 )
@@ -338,16 +347,21 @@ class DownloadOrchestrator(
                     userAgent = settings.userAgent
                 ).first()
                 val category = LinkResolver.classifyCategory(resolved.fileName, resolved.mimeType)
-                val outFile = uniqueFile(
-                    MediaStoreHelper.getAppDownloadDir(context, category),
-                    resolved.fileName
-                )
+                // Preserve existing partial file path if resuming from saved chunks
+                val outFile = if (currentTask.outputFilePath.isNotBlank()) {
+                    File(currentTask.outputFilePath).also { it.parentFile?.mkdirs() }
+                } else {
+                    uniqueFile(
+                        MediaStoreHelper.getAppDownloadDir(context, category),
+                        resolved.fileName
+                    )
+                }
                 currentTask = currentTask.copy(
                     resolvedUrl = resolved.directUrl,
                     headersJson = json.encodeToString(resolved.headers),
                     fileName = outFile.name,
                     mimeType = resolved.mimeType,
-                    totalBytes = resolved.totalBytes,
+                    totalBytes = if (currentTask.totalBytes > 0L) currentTask.totalBytes else resolved.totalBytes,
                     supportsRange = resolved.supportsRange,
                     outputFilePath = outFile.absolutePath,
                     megaKeyHex = resolved.megaKeyHex,
@@ -380,7 +394,8 @@ class DownloadOrchestrator(
                 speedLimitKbPerSec = settings.speedLimitKbPerSec
             ) { snapshot ->
                 val now = System.currentTimeMillis()
-                val isFinal = snapshot.totalBytes > 0L && snapshot.downloadedBytes >= snapshot.totalBytes
+                val isFinal = (snapshot.totalBytes > 0L && snapshot.downloadedBytes >= snapshot.totalBytes) ||
+                    snapshot.speedBytesPerSec == 0L
                 if (isFinal || now - lastDbFlushMs >= 650L) {
                     lastDbFlushMs = now
                     dao.updateProgress(
@@ -423,7 +438,7 @@ class DownloadOrchestrator(
                 latest.copy(
                     status = DownloadStatus.FAILED,
                     speedBytesPerSec = 0L,
-                    errorMessage = e.message ?: "Download failed"
+                    errorMessage = DownloadErrorFormatter.format(e).toDisplayMessage()
                 )
             )
         }

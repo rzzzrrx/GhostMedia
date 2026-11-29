@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
@@ -220,6 +221,7 @@ fun DownloadsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DownloadTaskCard(
     task: DownloadTaskEntity,
@@ -384,11 +386,18 @@ private fun DownloadTaskCard(
             }
 
             if (!task.errorMessage.isNullOrBlank()) {
-                Text(
-                    text = task.errorMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = RoseError
-                )
+                Surface(
+                    color = RoseError.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = task.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RoseError,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                }
             }
 
             if (!task.conversionMessage.isNullOrBlank() && task.status == DownloadStatus.COMPLETED) {
@@ -401,8 +410,9 @@ private fun DownloadTaskCard(
 
             // Action row when download finished
             if (task.status == DownloadStatus.COMPLETED) {
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     val hasSourceFile = task.outputFilePath.isNotBlank() && File(task.outputFilePath).exists()
@@ -440,6 +450,20 @@ private fun DownloadTaskCard(
                                 Icon(Icons.Default.OpenInNew, null, modifier = Modifier.size(16.dp))
                             },
                             label = { Text("Open") }
+                        )
+                    }
+                    val folderTarget = when {
+                        hasSourceFile -> File(task.outputFilePath)
+                        hasConvertedAudio -> File(task.convertedAudioPath!!)
+                        else -> null
+                    }
+                    if (folderTarget != null) {
+                        AssistChip(
+                            onClick = { MediaStoreHelper.openContainingFolder(context, folderTarget) },
+                            leadingIcon = {
+                                Icon(Icons.Default.FolderOpen, null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text("Open in Folder") }
                         )
                     }
                 }

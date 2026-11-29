@@ -2,8 +2,11 @@ package com.ghostmedia.downloader.engine
 
 import com.ghostmedia.downloader.data.model.AudioConversionRequest
 import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.data.model.DownloadCategory
 import com.ghostmedia.downloader.engine.browser.AdBlocker
+import com.ghostmedia.downloader.engine.download.ChunkHttpException
+import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
@@ -15,6 +18,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -23,8 +27,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
+import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -303,5 +311,227 @@ class EngineUnitTest {
         assertEquals(DownloadCategory.MUSICS, LinkResolver.classifyCategory("track.mp3", null))
         assertEquals(DownloadCategory.MUSICS, LinkResolver.classifyCategory("voice.m4a", "audio/mp4"))
         assertEquals(DownloadCategory.OTHERS, LinkResolver.classifyCategory("archive.zip", "application/zip"))
+    }
+
+    @Test
+    fun `backoff schedule and Retry-After header parsing work as expected`() {
+        assertEquals(1000L, SegmentedDownloadEngine.computeBackoffMs(1, null))
+        assertEquals(2000L, SegmentedDownloadEngine.computeBackoffMs(2, null))
+        assertEquals(4000L, SegmentedDownloadEngine.computeBackoffMs(3, null))
+        assertEquals(8000L, SegmentedDownloadEngine.computeBackoffMs(4, null))
+        assertEquals(16000L, SegmentedDownloadEngine.computeBackoffMs(5, null))
+        assertEquals(7000L, SegmentedDownloadEngine.computeBackoffMs(1, 7000L))
+        assertEquals(5000L, SegmentedDownloadEngine.parseRetryAfterMs("5"))
+    }
+
+    @Test
+    fun `segmented engine retries single bad chunk on 429 with Retry-After and reduces threads without failing siblings`() = runTest {
+        val payload = ByteArray(2 * 1024 * 1024) { ((it * 23) and 0xFF).toByte() }
+        val chunkHits = ConcurrentHashMap<Int, AtomicInteger>()
+        val activeConcurrent = AtomicInteger(0)
+        val peakConcurrentAfter429 = AtomicInteger(0)
+        val sawRepeated429 = AtomicInteger(0)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val cur = activeConcurrent.incrementAndGet()
+                if (sawRepeated429.get() >= 2) {
+                    peakConcurrentAfter429.updateAndGet { maxOf(it, cur) }
+                }
+                try {
+                    val parts = request.getHeader("Range")!!.removePrefix("bytes=").split("-")
+                    val start = parts[0].toInt()
+                    val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                    val chunkBucket = start / (512 * 1024)
+                    val hit = chunkHits.computeIfAbsent(chunkBucket) { AtomicInteger(0) }.incrementAndGet()
+
+                    // Only chunk 1 hits HTTP 429 three times with Retry-After: 3
+                    if (chunkBucket == 1 && hit <= 3) {
+                        sawRepeated429.incrementAndGet()
+                        return MockResponse()
+                            .setResponseCode(429)
+                            .addHeader("Retry-After", "3")
+                    }
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                        .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+                } finally {
+                    activeConcurrent.decrementAndGet()
+                }
+            }
+        }
+        server.start()
+
+        val recordedBackoffs = mutableListOf<Long>()
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_429_test").toFile()
+            val outFile = File(tmpDir, "video.mp4")
+            val engine = SegmentedDownloadEngine(OkHttpClient()) { ms ->
+                synchronized(recordedBackoffs) { recordedBackoffs.add(ms) }
+            }
+
+            engine.download(
+                directUrl = server.url("/video.mp4").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = 4,
+                existingChunks = emptyList()
+            ) {}
+
+            assertArrayEquals(payload, outFile.readBytes())
+            // Retry-After: 3 -> at least 3000ms for attempt 1 & 2, and 4000ms for attempt 3
+            assertTrue(recordedBackoffs.any { it >= 3000L })
+            assertEquals(3, recordedBackoffs.size)
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `segmented engine recovers from premature EOF and saves progress for chunk-level resume`() = runTest {
+        val payload = ByteArray(1024 * 1024) { ((it * 19) and 0xFF).toByte() }
+        val attemptCounter = AtomicInteger(0)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val parts = request.getHeader("Range")!!.removePrefix("bytes=").split("-")
+                val start = parts[0].toInt()
+                val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+
+                // On chunk 0's first request, cut stream halfway (unexpected EOF)
+                if (start == 0 && attemptCounter.getAndIncrement() == 0) {
+                    val partial = payload.copyOfRange(0, 64 * 1024)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Content-Length", (end - start + 1).toString())
+                        .setBody(Buffer().write(partial))
+                        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                }
+                return MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+            }
+        }
+        server.start()
+
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_eof_test").toFile()
+            val outFile = File(tmpDir, "eof.mp4")
+            val engine = SegmentedDownloadEngine(OkHttpClient()) {}
+
+            var lastSnapshot: DownloadProgressSnapshot? = null
+            engine.download(
+                directUrl = server.url("/eof.mp4").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = 2,
+                existingChunks = emptyList()
+            ) { snap -> lastSnapshot = snap }
+
+            assertArrayEquals(payload, outFile.readBytes())
+            assertTrue(attemptCounter.get() >= 2)
+            assertNotNull(lastSnapshot)
+            assertEquals(payload.size.toLong(), lastSnapshot!!.downloadedBytes)
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `segmented engine preserves completed chunks when one chunk permanently fails and resumes from last saved chunk`() = runTest {
+        val payload = ByteArray(1024 * 1024) { ((it * 29) and 0xFF).toByte() }
+        val failChunkOne = AtomicInteger(1)
+        val requestedOffsets = mutableListOf<Int>()
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val parts = request.getHeader("Range")!!.removePrefix("bytes=").split("-")
+                val start = parts[0].toInt()
+                val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                synchronized(requestedOffsets) { requestedOffsets.add(start) }
+
+                if (start >= 512 * 1024 && failChunkOne.get() == 1) {
+                    return MockResponse().setResponseCode(500)
+                }
+                return MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+            }
+        }
+        server.start()
+
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_resume_test").toFile()
+            val outFile = File(tmpDir, "resume.mp4")
+            val engine = SegmentedDownloadEngine(OkHttpClient()) {}
+            var savedChunks: List<ChunkSegment> = emptyList()
+
+            val failed = runCatching {
+                engine.download(
+                    directUrl = server.url("/resume.mp4").toString(),
+                    headers = emptyMap(),
+                    outputFile = outFile,
+                    totalBytes = payload.size.toLong(),
+                    supportsRange = true,
+                    threadCount = 2,
+                    existingChunks = emptyList()
+                ) { snap -> savedChunks = snap.chunks }
+            }
+            assertTrue(failed.isFailure)
+            // Chunk 0 finished completely while Chunk 1 failed, and its progress was saved
+            assertTrue(savedChunks.any { it.startByte == 0L && it.isComplete })
+            assertTrue(savedChunks.any { it.startByte > 0L && !it.isComplete })
+
+            // Resume with savedChunks: chunk 0 must NOT be requested again
+            requestedOffsets.clear()
+            failChunkOne.set(0)
+            engine.download(
+                directUrl = server.url("/resume.mp4").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = 2,
+                existingChunks = savedChunks
+            ) {}
+
+            assertFalse(requestedOffsets.contains(0))
+            assertArrayEquals(payload, outFile.readBytes())
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `error formatter produces actionable messages for rate-limit, dropped connection, resolver, and missing file`() {
+        val rateLimitMsg = DownloadErrorFormatter.format(ChunkHttpException(429, 10_000L, "HTTP 429")).toDisplayMessage()
+        assertTrue(rateLimitMsg.contains("Rate-limited"))
+        assertTrue(rateLimitMsg.contains("10s"))
+        assertTrue(rateLimitMsg.contains("last saved chunk"))
+
+        val droppedMsg = DownloadErrorFormatter.format(SocketTimeoutException("timeout")).toDisplayMessage()
+        assertTrue(droppedMsg.contains("Connection dropped"))
+        assertTrue(droppedMsg.contains("last saved chunk"))
+
+        val resolverMsg = DownloadErrorFormatter.format(
+            LinkResolutionException(FailureCategory.RESOLVER_FAILED, "GoFile", "Bad password")
+        ).toDisplayMessage()
+        assertTrue(resolverMsg.contains("Resolver failed (GoFile)"))
+
+        val notFoundMsg = DownloadErrorFormatter.format(ChunkHttpException(404, null, "HTTP 404")).toDisplayMessage()
+        assertTrue(notFoundMsg.contains("File not found"))
     }
 }

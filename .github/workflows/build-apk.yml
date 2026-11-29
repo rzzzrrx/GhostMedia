@@ -34,18 +34,25 @@ jobs:
         run: gradle testDebugUnitTest
 
       - name: Build Debug APK
-        run: gradle assembleDebug
+        run: gradle assembleDebug -PversionCode=${{ 10 + github.run_number }} -PversionName=1.0.${{ github.run_number }}
 
       - name: Build Release APK (unsigned)
-        run: gradle assembleRelease
+        run: gradle assembleRelease -PversionCode=${{ 10 + github.run_number }} -PversionName=1.0.${{ github.run_number }}
 
-      - name: Sign Release APK for direct installation
+      - name: Sign Release APK with persistent release certificate
+        env:
+          RELEASE_KEY_PEM: ${{ secrets.RELEASE_KEY_PEM }}
+          RELEASE_CERT_PEM: ${{ secrets.RELEASE_CERT_PEM }}
         run: |
-          KEYSTORE=/tmp/ghostmedia-release.jks
-          keytool -genkeypair -v -keystore "$KEYSTORE" \
-            -alias ghostmedia -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass ghostmedia123 -keypass ghostmedia123 \
-            -dname "CN=GhostMedia, OU=Personal, O=GhostMedia, L=Local, ST=NA, C=US"
+          if [ -z "$RELEASE_KEY_PEM" ] || [ -z "$RELEASE_CERT_PEM" ]; then
+            echo "Missing RELEASE_KEY_PEM or RELEASE_CERT_PEM secret"
+            exit 1
+          fi
+
+          printf '%s\n' "$RELEASE_KEY_PEM" > /tmp/release_rsa.pem
+          printf '%s\n' "$RELEASE_CERT_PEM" > /tmp/release_cert.pem
+          openssl pkcs8 -topk8 -inform PEM -outform DER \
+            -in /tmp/release_rsa.pem -out /tmp/release_key.pk8 -nocrypt
 
           UNSIGNED_APK=$(ls app/build/outputs/apk/release/*-unsigned.apk | head -n 1)
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
@@ -54,12 +61,12 @@ jobs:
           cp app/build/outputs/apk/debug/*.apk dist/GhostMedia-debug.apk
           "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$UNSIGNED_APK" /tmp/aligned-release.apk
           "$BUILD_TOOLS_DIR/apksigner" sign \
-            --ks "$KEYSTORE" \
-            --ks-key-alias ghostmedia \
-            --ks-pass pass:ghostmedia123 \
-            --key-pass pass:ghostmedia123 \
+            --key /tmp/release_key.pk8 \
+            --cert /tmp/release_cert.pem \
             --out dist/GhostMedia-release.apk \
             /tmp/aligned-release.apk
+          "$BUILD_TOOLS_DIR/apksigner" verify --print-certs dist/GhostMedia-release.apk
+          rm -f /tmp/release_rsa.pem /tmp/release_key.pk8 /tmp/release_cert.pem /tmp/aligned-release.apk
           ls -lh dist/
 
       - name: Upload Debug APK artifact
@@ -86,5 +93,5 @@ jobs:
           gh release delete "$TAG" --yes || true
           gh release create "$TAG" dist/GhostMedia-release.apk dist/GhostMedia-debug.apk \
             --target "${{ github.sha }}" \
-            --title "GhostMedia $TAG" \
+            --title "GhostMedia $TAG (build ${{ github.run_number }})" \
             --notes "Built-in FFmpeg + 1DM/Ghost-Downloader-3 segmented engine (Mega.nz & GoFile.io). Install \`GhostMedia-release.apk\` directly on Android."
