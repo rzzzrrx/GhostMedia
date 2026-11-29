@@ -8,10 +8,12 @@ import com.ghostmedia.downloader.data.model.ProxyConfig
 import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.model.TaskProxyMode
+import com.ghostmedia.downloader.data.settings.AppSettings
 import com.ghostmedia.downloader.engine.browser.AdBlocker
 import com.ghostmedia.downloader.engine.download.BandwidthEstimator
 import com.ghostmedia.downloader.engine.download.ChunkHttpException
 import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
+import com.ghostmedia.downloader.engine.download.HostProfileTracker
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
 import com.ghostmedia.downloader.engine.network.BrowserHttpProfile
@@ -31,6 +33,7 @@ import com.ghostmedia.downloader.engine.resolver.toHex
 import com.ghostmedia.downloader.util.BatchUrlParser
 import com.ghostmedia.downloader.util.ClipboardLinkDetector
 import kotlinx.coroutines.test.runTest
+import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.TlsVersion
@@ -1527,5 +1530,108 @@ class EngineUnitTest {
             ),
             batchResult.urls
         )
+    }
+
+    @Test
+    fun `auto thread mode is default and host profile tracker identifies rate-limiting hosts and headers`() {
+        assertEquals(AppSettings.AUTO_THREADS, AppSettings().defaultThreads)
+        assertEquals(0, AppSettings().defaultThreads)
+
+        assertTrue(HostProfileTracker.isKnownRateLimitedHost("bunkr.si"))
+        assertTrue(HostProfileTracker.isKnownRateLimitedHost("media-files.bunkr.ru"))
+        assertTrue(HostProfileTracker.isKnownRateLimitedHost("cdn.bunkrr.su"))
+        assertTrue(HostProfileTracker.isKnownRateLimitedHost("cyberdrop.me"))
+        assertFalse(HostProfileTracker.isKnownRateLimitedHost("cdn.example.com"))
+
+        val limitedHeaders = Headers.headersOf("X-RateLimit-Remaining", "2")
+        assertTrue(HostProfileTracker.hasRateLimitHeaders(limitedHeaders))
+
+        val generousHeaders = Headers.headersOf("X-RateLimit-Limit", "1000", "X-RateLimit-Remaining", "999")
+        assertFalse(HostProfileTracker.hasRateLimitHeaders(generousHeaders))
+
+        val tracker = HostProfileTracker()
+        tracker.recordProbe("cdn.example.com", 20_000_000L, rateLimited = false)
+        assertFalse(tracker.isRateLimited("cdn.example.com"))
+        tracker.recordThrottle("cdn.example.com", 3)
+        assertTrue(tracker.isRateLimited("cdn.example.com"))
+        assertEquals(3, tracker.profileFor("cdn.example.com")?.learnedMaxThreads)
+    }
+
+    @Test
+    fun `auto thread mode probes host and starts low on rate-limit headers then scales down on 429`() = runTest {
+        val payload = ByteArray(2 * 1024 * 1024) { ((it * 29) and 0xFF).toByte() }
+        val activeConcurrent = AtomicInteger(0)
+        val peakConcurrent = AtomicInteger(0)
+        val requestedRanges = mutableListOf<String>()
+        val chunkHits = ConcurrentHashMap<Int, AtomicInteger>()
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val cur = activeConcurrent.incrementAndGet()
+                peakConcurrent.updateAndGet { maxOf(it, cur) }
+                try {
+                    val range = request.getHeader("Range")!!
+                    synchronized(requestedRanges) { requestedRanges.add(range) }
+                    val parts = range.removePrefix("bytes=").split("-")
+                    val start = parts[0].toInt()
+                    val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                    val bucket = start / (512 * 1024)
+                    val hit = chunkHits.computeIfAbsent(bucket) { AtomicInteger(0) }.incrementAndGet()
+
+                    if (bucket == 2 && hit == 1) {
+                        return MockResponse()
+                            .setResponseCode(429)
+                            .addHeader("Retry-After", "1")
+                    }
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                        .addHeader("X-RateLimit-Remaining", "3")
+                        .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+                } finally {
+                    activeConcurrent.decrementAndGet()
+                }
+            }
+        }
+        server.start()
+
+        val backoffs = mutableListOf<Long>()
+        try {
+            val estimator = BandwidthEstimator().apply {
+                // Seed high global bandwidth to verify Auto still probes fresh host instead of blasting 16 threads
+                recordSample(50L * 1024L * 1024L, 1_000_000_000L)
+            }
+            val tracker = HostProfileTracker()
+            val tmpDir = Files.createTempDirectory("ghost_auto_host_test").toFile()
+            val outFile = File(tmpDir, "auto_limited.bin")
+            val engine = SegmentedDownloadEngine(
+                httpClient = OkHttpClient(),
+                backoffDelayFn = { ms -> synchronized(backoffs) { backoffs.add(ms) } },
+                bandwidthEstimator = estimator,
+                hostProfileTracker = tracker
+            )
+
+            val url = server.url("/auto_limited.bin").toString()
+            val host = HostProfileTracker.extractHost(url)
+            engine.download(
+                directUrl = url,
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = SegmentedDownloadEngine.AUTO_THREADS,
+                existingChunks = emptyList()
+            ) {}
+
+            assertArrayEquals(payload, outFile.readBytes())
+            assertEquals("bytes=0-${SegmentedDownloadEngine.PROBE_CHUNK_BYTES - 1L}", requestedRanges.first())
+            assertTrue(peakConcurrent.get() <= SegmentedDownloadEngine.AUTO_RATE_LIMITED_INITIAL_THREADS)
+            assertTrue(tracker.isRateLimited(host))
+            assertEquals(1, backoffs.size)
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
     }
 }

@@ -19,7 +19,7 @@ data class DownloadTaskEntity(
     val downloadedBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
     val supportsRange: Boolean = false,
-    val threadCount: Int = 8,
+    val threadCount: Int = 0,
     val status: DownloadStatus = DownloadStatus.QUEUED,
     val errorMessage: String? = null,
     val outputFilePath: String = "",

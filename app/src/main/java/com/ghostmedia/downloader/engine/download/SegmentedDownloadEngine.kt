@@ -18,11 +18,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.URI
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
@@ -75,6 +77,133 @@ class BandwidthEstimator(
     }
 }
 
+data class HostProfile(
+    val host: String,
+    val ewmaBps: Long = 0L,
+    val rateLimited: Boolean = false,
+    val learnedMaxThreads: Int = SegmentedDownloadEngine.AUTO_MAX_THREADS,
+    val lastUpdatedMs: Long = 0L
+)
+
+/**
+ * Tracks per-host throughput and rate-limit behavior so Auto thread selection starts low on
+ * rate-limiting hosts (e.g. Bunkr or hosts returning 429/503/rate-limit headers) while allowing
+ * fast CDNs to scale up as long as throughput keeps climbing.
+ */
+class HostProfileTracker(
+    private val alpha: Double = 0.4
+) {
+    private val profiles = ConcurrentHashMap<String, HostProfile>()
+
+    fun profileFor(host: String?): HostProfile? {
+        val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        return profiles[normalized]
+    }
+
+    fun isRateLimited(host: String?): Boolean {
+        val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+        return isKnownRateLimitedHost(normalized) || (profiles[normalized]?.rateLimited == true)
+    }
+
+    fun recordProbe(
+        host: String?,
+        bps: Long,
+        rateLimited: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
+        profiles.compute(normalized) { _, existing ->
+            val prevBps = existing?.ewmaBps ?: 0L
+            val nextBps = when {
+                bps <= 0L -> prevBps
+                prevBps <= 0L -> bps
+                else -> (alpha * bps + (1.0 - alpha) * prevBps).toLong()
+            }
+            val wasLimited = (existing?.rateLimited == true) || rateLimited || isKnownRateLimitedHost(normalized)
+            val maxCap = existing?.learnedMaxThreads ?: if (wasLimited) {
+                SegmentedDownloadEngine.AUTO_RATE_LIMITED_MAX_THREADS
+            } else {
+                SegmentedDownloadEngine.AUTO_MAX_THREADS
+            }
+            HostProfile(
+                host = normalized,
+                ewmaBps = nextBps,
+                rateLimited = wasLimited,
+                learnedMaxThreads = maxCap,
+                lastUpdatedMs = nowMs
+            )
+        }
+    }
+
+    fun recordSample(host: String?, bps: Long, nowMs: Long = System.currentTimeMillis()) {
+        if (bps <= 0L) return
+        val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
+        profiles.compute(normalized) { _, existing ->
+            val prevBps = existing?.ewmaBps ?: 0L
+            val nextBps = if (prevBps <= 0L) bps else (alpha * bps + (1.0 - alpha) * prevBps).toLong()
+            val wasLimited = (existing?.rateLimited == true) || isKnownRateLimitedHost(normalized)
+            HostProfile(
+                host = normalized,
+                ewmaBps = nextBps,
+                rateLimited = wasLimited,
+                learnedMaxThreads = existing?.learnedMaxThreads ?: if (wasLimited) {
+                    SegmentedDownloadEngine.AUTO_RATE_LIMITED_MAX_THREADS
+                } else {
+                    SegmentedDownloadEngine.AUTO_MAX_THREADS
+                },
+                lastUpdatedMs = nowMs
+            )
+        }
+    }
+
+    fun recordThrottle(host: String?, reducedThreads: Int, nowMs: Long = System.currentTimeMillis()) {
+        val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
+        val clamped = reducedThreads.coerceIn(1, SegmentedDownloadEngine.AUTO_MAX_THREADS)
+        profiles.compute(normalized) { _, existing ->
+            val prevCap = existing?.learnedMaxThreads ?: SegmentedDownloadEngine.AUTO_MAX_THREADS
+            HostProfile(
+                host = normalized,
+                ewmaBps = existing?.ewmaBps ?: 0L,
+                rateLimited = true,
+                learnedMaxThreads = minOf(prevCap, clamped),
+                lastUpdatedMs = nowMs
+            )
+        }
+    }
+
+    companion object {
+        private val RATE_LIMITED_HOST_TOKENS = listOf(
+            "bunkr",
+            "bunkrr",
+            "cyberdrop",
+            "pixeldrain",
+            "1fichier",
+            "rapidgator",
+            "nitroflare",
+            "krakenfiles"
+        )
+
+        fun extractHost(url: String): String? =
+            runCatching { URI(url).host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } }.getOrNull()
+
+        fun isKnownRateLimitedHost(host: String?): Boolean {
+            val normalized = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+            return RATE_LIMITED_HOST_TOKENS.any { token -> normalized.contains(token) }
+        }
+
+        fun hasRateLimitHeaders(headers: Headers): Boolean {
+            val remaining = headers["X-RateLimit-Remaining"] ?: headers["RateLimit-Remaining"]
+            if (remaining?.trim()?.toIntOrNull()?.let { it <= 5 } == true) return true
+
+            val limit = headers["X-RateLimit-Limit"] ?: headers["RateLimit-Limit"]
+            if (limit?.trim()?.toIntOrNull()?.let { it <= 10 } == true) return true
+
+            if (!headers["Retry-After"].isNullOrBlank()) return true
+            return false
+        }
+    }
+}
+
 internal class ChunkHttpException(
     val statusCode: Int,
     val retryAfterMs: Long?,
@@ -102,9 +231,16 @@ class SegmentedDownloadEngine(
     private val httpClient: OkHttpClient,
     private val backoffDelayFn: suspend (Long) -> Unit = { ms -> delay(ms) },
     private val bandwidthEstimator: BandwidthEstimator = BandwidthEstimator(),
-    private val autoBandwidthProbeThresholdBytes: Long = AUTO_BANDWIDTH_PROBE_MIN_BYTES
+    private val autoBandwidthProbeThresholdBytes: Long = AUTO_BANDWIDTH_PROBE_MIN_BYTES,
+    private val hostProfileTracker: HostProfileTracker = HostProfileTracker()
 ) {
     companion object {
+        const val AUTO_THREADS = 0
+        const val AUTO_MAX_THREADS = 16
+        const val AUTO_INITIAL_MAX_THREADS = 8
+        const val AUTO_RATE_LIMITED_INITIAL_THREADS = 2
+        const val AUTO_RATE_LIMITED_MAX_THREADS = 6
+        const val AUTO_MODE_PROBE_MIN_BYTES = 1024L * 1024L
         const val MIN_SPLIT_BYTES = 512L * 1024L          // 512 KB minimum file size for splitting
         const val MIN_STEAL_BYTES = 512L * 1024L          // 512 KB minimum remaining to steal half
         const val MIN_FAST_SPLIT_BYTES = 1024L * 1024L    // 1 MB minimum remaining to proactively split a fast segment
@@ -121,6 +257,9 @@ class SegmentedDownloadEngine(
         const val BASE_BACKOFF_MS = 1000L
         private const val PROGRESS_INTERVAL_MS = 400L
         private const val CHUNK_SPEED_WINDOW_NS = 150_000_000L
+        private const val SCALE_EVAL_TICKS = 2
+        private const val SCALE_CLIMB_NUMERATOR = 108L
+        private const val SCALE_CLIMB_DENOMINATOR = 100L
 
         /**
          * Computes exponential backoff (`1s, 2s, 4s, 8s, 16s`) for retry [attempt] (1-based),
@@ -398,7 +537,17 @@ class SegmentedDownloadEngine(
             }
         }
 
-        val maxWorkers = threadCount.coerceIn(1, 16)
+        val isAutoMode = threadCount <= 0
+        val host = HostProfileTracker.extractHost(directUrl)
+        val hostProfile = hostProfileTracker.profileFor(host)
+        val knownHostRateLimited = hostProfileTracker.isRateLimited(host)
+        val maxWorkers = if (isAutoMode) AUTO_MAX_THREADS else threadCount.coerceIn(1, 16)
+        val effectiveProbeThreshold = if (isAutoMode) {
+            minOf(autoBandwidthProbeThresholdBytes, AUTO_MODE_PROBE_MIN_BYTES)
+        } else {
+            autoBandwidthProbeThresholdBytes
+        }
+
         val chunkMutex = Mutex()
         val sessionBytes = AtomicLong(0L)
         val chunkSpeedsBps = ConcurrentHashMap<Int, Long>()
@@ -408,34 +557,59 @@ class SegmentedDownloadEngine(
         val rateLimitHits = AtomicInteger(0)
         val throttleCooldownUntilMs = AtomicLong(0L)
 
-        val knownBps = when {
-            initialBandwidthBps > 0L -> initialBandwidthBps
-            bandwidthEstimator.currentBps() > 0L -> bandwidthEstimator.currentBps()
-            else -> 0L
+        val knownBps = if (isAutoMode) {
+            if (initialBandwidthBps > 0L) initialBandwidthBps else (hostProfile?.ewmaBps ?: 0L)
+        } else {
+            when {
+                initialBandwidthBps > 0L -> initialBandwidthBps
+                bandwidthEstimator.currentBps() > 0L -> bandwidthEstimator.currentBps()
+                else -> 0L
+            }
         }
 
         val chunkList = mutableListOf<ChunkSegment>()
         var initialWorkerTarget = maxWorkers
+        var adaptiveCap = maxWorkers
 
         val hasValidResume = existingChunks.isNotEmpty() && existingChunks.sumOf { it.totalLength } == totalBytes
         if (hasValidResume) {
             chunkList.addAll(existingChunks.map { it.copy(active = false) })
-            if (knownBps > 0L) {
+            if (isAutoMode) {
+                val hintBps = knownBps.takeIf { it > 0L } ?: bandwidthEstimator.currentBps()
+                if (knownHostRateLimited) {
+                    adaptiveCap = minOf(maxWorkers, hostProfile?.learnedMaxThreads ?: AUTO_RATE_LIMITED_MAX_THREADS)
+                    initialWorkerTarget = minOf(AUTO_RATE_LIMITED_INITIAL_THREADS, adaptiveCap)
+                } else if (hintBps > 0L) {
+                    val hintPlan = planChunksForBandwidth(totalBytes, maxWorkers, hintBps)
+                    initialWorkerTarget = hintPlan.targetThreads.coerceIn(1, minOf(maxWorkers, AUTO_INITIAL_MAX_THREADS))
+                } else {
+                    initialWorkerTarget = minOf(4, maxWorkers)
+                }
+            } else if (knownBps > 0L) {
                 val hintPlan = planChunksForBandwidth(totalBytes, maxWorkers, knownBps)
                 initialWorkerTarget = hintPlan.targetThreads.coerceIn(1, maxWorkers)
             }
         } else if (knownBps > 0L) {
             val plan = planChunksForBandwidth(totalBytes, maxWorkers, knownBps)
             chunkList.addAll(plan.chunks)
-            initialWorkerTarget = plan.targetThreads.coerceIn(1, maxWorkers)
-        } else if (totalBytes >= autoBandwidthProbeThresholdBytes && maxWorkers > 1) {
-            // Auto bandwidth detection: fetch the initial 512 KB chunk directly into offset 0 (zero waste),
-            // measure throughput, and size all remaining chunks + initial thread concurrency from it.
+            initialWorkerTarget = if (isAutoMode && knownHostRateLimited) {
+                adaptiveCap = minOf(maxWorkers, hostProfile?.learnedMaxThreads ?: AUTO_RATE_LIMITED_MAX_THREADS)
+                minOf(AUTO_RATE_LIMITED_INITIAL_THREADS, adaptiveCap, chunkList.size.coerceAtLeast(1))
+            } else if (isAutoMode) {
+                plan.targetThreads.coerceIn(1, minOf(maxWorkers, AUTO_INITIAL_MAX_THREADS))
+            } else {
+                plan.targetThreads.coerceIn(1, maxWorkers)
+            }
+        } else if (totalBytes >= effectiveProbeThreshold && maxWorkers > 1) {
+            // Auto bandwidth & host detection: fetch initial 512 KB chunk directly into offset 0 (zero waste),
+            // inspect rate-limit headers, measure throughput, and size remaining chunks + initial concurrency.
             val probeEnd = (PROBE_CHUNK_BYTES - 1L).coerceAtMost(totalBytes - 1L)
             val probeChunk = ChunkSegment(id = 0, startByte = 0L, endByte = probeEnd, active = true)
             chunkList.add(probeChunk)
             val targetConcurrencyPlaceholder = AtomicInteger(1)
+            val adaptiveCapPlaceholder = AtomicInteger(maxWorkers)
             val perWorkerLimitBps = if (speedLimitKbPerSec > 0) (speedLimitKbPerSec * 1024L) else 0L
+            var probeSawRateLimitHeaders = false
 
             val probeStartNs = System.nanoTime()
             downloadChunkWithRetry(
@@ -450,12 +624,19 @@ class SegmentedDownloadEngine(
                 chunkErrors = chunkErrors,
                 chunkSpeedsBps = chunkSpeedsBps,
                 targetConcurrency = targetConcurrencyPlaceholder,
+                adaptiveMaxWorkers = adaptiveCapPlaceholder,
                 rateLimitHits = rateLimitHits,
                 throttleCooldownUntilMs = throttleCooldownUntilMs,
                 sessionBytes = sessionBytes,
+                host = host,
                 megaKey = megaKey,
                 megaNonce = megaNonce,
                 perWorkerLimitBps = perWorkerLimitBps,
+                onResponseHeaders = { respHeaders ->
+                    if (HostProfileTracker.hasRateLimitHeaders(respHeaders)) {
+                        probeSawRateLimitHeaders = true
+                    }
+                },
                 onChunkStateChanged = { }
             )
             val probeElapsedNs = (System.nanoTime() - probeStartNs).coerceAtLeast(1L)
@@ -473,6 +654,9 @@ class SegmentedDownloadEngine(
                 .takeIf { it > 0L }
                 ?: ((probeBytes * 1_000_000_000L) / probeElapsedNs).coerceAtLeast(1L)
 
+            val detectedRateLimited = knownHostRateLimited || probeSawRateLimitHeaders || rateLimitHits.get() > 0
+            hostProfileTracker.recordProbe(host, measuredBps, detectedRateLimited)
+
             val remainingStart = probeEnd + 1L
             if (remainingStart < totalBytes) {
                 val plan = planChunksForBandwidth(
@@ -483,17 +667,39 @@ class SegmentedDownloadEngine(
                     startingId = 1
                 )
                 chunkList.addAll(plan.chunks)
-                initialWorkerTarget = if (rateLimitHits.get() >= 2) {
-                    1
+                if (isAutoMode && detectedRateLimited) {
+                    adaptiveCap = if (rateLimitHits.get() > 0) {
+                        minOf(2, maxWorkers)
+                    } else {
+                        minOf(maxWorkers, hostProfile?.learnedMaxThreads ?: AUTO_RATE_LIMITED_MAX_THREADS)
+                    }
+                    initialWorkerTarget = if (rateLimitHits.get() > 0) {
+                        1
+                    } else {
+                        minOf(AUTO_RATE_LIMITED_INITIAL_THREADS, adaptiveCap, plan.targetThreads)
+                    }
+                } else if (isAutoMode) {
+                    initialWorkerTarget = plan.targetThreads.coerceIn(1, minOf(maxWorkers, AUTO_INITIAL_MAX_THREADS))
                 } else {
-                    plan.targetThreads.coerceIn(1, maxWorkers)
+                    initialWorkerTarget = if (rateLimitHits.get() >= 2) {
+                        1
+                    } else {
+                        plan.targetThreads.coerceIn(1, maxWorkers)
+                    }
                 }
             }
         } else {
-            chunkList.addAll(createInitialChunks(totalBytes, maxWorkers))
+            val initCount = if (isAutoMode) {
+                if (knownHostRateLimited) minOf(AUTO_RATE_LIMITED_INITIAL_THREADS, maxWorkers) else minOf(4, maxWorkers)
+            } else {
+                maxWorkers
+            }
+            chunkList.addAll(createInitialChunks(totalBytes, initCount))
+            initialWorkerTarget = chunkList.size.coerceIn(1, maxWorkers)
         }
 
-        val targetConcurrency = AtomicInteger(initialWorkerTarget.coerceIn(1, maxWorkers))
+        val adaptiveMaxWorkers = AtomicInteger(adaptiveCap.coerceIn(1, maxWorkers))
+        val targetConcurrency = AtomicInteger(initialWorkerTarget.coerceIn(1, adaptiveMaxWorkers.get()))
 
         fun wakeParkedWorkersLocked() {
             if (parkedSignals.isNotEmpty()) {
@@ -506,11 +712,13 @@ class SegmentedDownloadEngine(
         val monitorJob: Job = launchDynamicMonitor(
             totalBytes = totalBytes,
             maxWorkers = maxWorkers,
+            host = host,
             chunkMutex = chunkMutex,
             chunkList = chunkList,
             deferredChunkIds = deferredChunkIds,
             chunkSpeedsBps = chunkSpeedsBps,
             targetConcurrency = targetConcurrency,
+            adaptiveMaxWorkers = adaptiveMaxWorkers,
             throttleCooldownUntilMs = throttleCooldownUntilMs,
             sessionBytes = sessionBytes,
             wakeParkedWorkersLocked = ::wakeParkedWorkersLocked,
@@ -534,9 +742,11 @@ class SegmentedDownloadEngine(
                         chunkSpeedsBps = chunkSpeedsBps,
                         parkedSignals = parkedSignals,
                         targetConcurrency = targetConcurrency,
+                        adaptiveMaxWorkers = adaptiveMaxWorkers,
                         rateLimitHits = rateLimitHits,
                         throttleCooldownUntilMs = throttleCooldownUntilMs,
                         sessionBytes = sessionBytes,
+                        host = host,
                         megaKey = megaKey,
                         megaNonce = megaNonce,
                         speedLimitKbPerSec = speedLimitKbPerSec,
@@ -565,9 +775,11 @@ class SegmentedDownloadEngine(
                         chunkSpeedsBps = chunkSpeedsBps,
                         parkedSignals = parkedSignals,
                         targetConcurrency = targetConcurrency,
+                        adaptiveMaxWorkers = adaptiveMaxWorkers,
                         rateLimitHits = rateLimitHits,
                         throttleCooldownUntilMs = throttleCooldownUntilMs,
                         sessionBytes = sessionBytes,
+                        host = host,
                         megaKey = megaKey,
                         megaNonce = megaNonce,
                         speedLimitKbPerSec = speedLimitKbPerSec,
@@ -633,9 +845,11 @@ class SegmentedDownloadEngine(
         chunkSpeedsBps: ConcurrentHashMap<Int, Long>,
         parkedSignals: MutableList<CompletableDeferred<Unit>>,
         targetConcurrency: AtomicInteger,
+        adaptiveMaxWorkers: AtomicInteger,
         rateLimitHits: AtomicInteger,
         throttleCooldownUntilMs: AtomicLong,
         sessionBytes: AtomicLong,
+        host: String?,
         megaKey: ByteArray?,
         megaNonce: ByteArray?,
         speedLimitKbPerSec: Int,
@@ -695,9 +909,11 @@ class SegmentedDownloadEngine(
                     chunkErrors = chunkErrors,
                     chunkSpeedsBps = chunkSpeedsBps,
                     targetConcurrency = targetConcurrency,
+                    adaptiveMaxWorkers = adaptiveMaxWorkers,
                     rateLimitHits = rateLimitHits,
                     throttleCooldownUntilMs = throttleCooldownUntilMs,
                     sessionBytes = sessionBytes,
+                    host = host,
                     megaKey = megaKey,
                     megaNonce = megaNonce,
                     perWorkerLimitBps = perWorkerLimitBps,
@@ -732,12 +948,15 @@ class SegmentedDownloadEngine(
         chunkErrors: MutableMap<Int, IOException>,
         chunkSpeedsBps: ConcurrentHashMap<Int, Long>,
         targetConcurrency: AtomicInteger,
+        adaptiveMaxWorkers: AtomicInteger,
         rateLimitHits: AtomicInteger,
         throttleCooldownUntilMs: AtomicLong,
         sessionBytes: AtomicLong,
+        host: String?,
         megaKey: ByteArray?,
         megaNonce: ByteArray?,
         perWorkerLimitBps: Long,
+        onResponseHeaders: ((Headers) -> Unit)? = null,
         onChunkStateChanged: suspend () -> Unit
     ) {
         var attempt = 0
@@ -762,7 +981,8 @@ class SegmentedDownloadEngine(
                     sessionBytes = sessionBytes,
                     megaKey = megaKey,
                     megaNonce = megaNonce,
-                    perWorkerLimitBps = perWorkerLimitBps
+                    perWorkerLimitBps = perWorkerLimitBps,
+                    onResponseHeaders = onResponseHeaders
                 )
                 chunkMutex.withLock { chunkErrors.remove(assigned.id) }
                 return
@@ -771,13 +991,14 @@ class SegmentedDownloadEngine(
             } catch (ioe: IOException) {
                 val isNonRetryableHttp = ioe is ChunkHttpException && !ioe.isRetryable
                 if (ioe is ChunkHttpException && ioe.isThrottled) {
-                    throttleCooldownUntilMs.set(System.currentTimeMillis() + THROTTLE_COOLDOWN_MS)
-                    val hits = rateLimitHits.incrementAndGet()
-                    if (hits >= 2 || ioe.statusCode != 429) {
-                        targetConcurrency.updateAndGet { cur ->
-                            if (cur > 1) (cur / 2).coerceAtLeast(1) else 1
-                        }
+                    val cooldownMs = maxOf(THROTTLE_COOLDOWN_MS, ioe.retryAfterMs ?: 0L)
+                    throttleCooldownUntilMs.set(System.currentTimeMillis() + cooldownMs)
+                    rateLimitHits.incrementAndGet()
+                    val reduced = targetConcurrency.updateAndGet { cur ->
+                        if (cur > 1) (cur / 2).coerceAtLeast(1) else 1
                     }
+                    adaptiveMaxWorkers.updateAndGet { cap -> minOf(cap, reduced) }
+                    hostProfileTracker.recordThrottle(host, reduced)
                 }
 
                 attempt++
@@ -810,7 +1031,8 @@ class SegmentedDownloadEngine(
         sessionBytes: AtomicLong,
         megaKey: ByteArray?,
         megaNonce: ByteArray?,
-        perWorkerLimitBps: Long
+        perWorkerLimitBps: Long,
+        onResponseHeaders: ((Headers) -> Unit)? = null
     ) {
         var cursor = initialChunk.currentOffset
         val req = Request.Builder()
@@ -832,6 +1054,7 @@ class SegmentedDownloadEngine(
 
         try {
             call.execute().use { resp ->
+                onResponseHeaders?.invoke(resp.headers)
                 if (!resp.isSuccessful && resp.code != 206) {
                     val retryAfterMs = parseRetryAfterMs(resp.header("Retry-After"))
                     throw ChunkHttpException(
@@ -1079,11 +1302,13 @@ class SegmentedDownloadEngine(
     private fun CoroutineScope.launchDynamicMonitor(
         totalBytes: Long,
         maxWorkers: Int,
+        host: String?,
         chunkMutex: Mutex,
         chunkList: MutableList<ChunkSegment>,
         deferredChunkIds: Set<Int>,
         chunkSpeedsBps: ConcurrentHashMap<Int, Long>,
         targetConcurrency: AtomicInteger,
+        adaptiveMaxWorkers: AtomicInteger,
         throttleCooldownUntilMs: AtomicLong,
         sessionBytes: AtomicLong,
         wakeParkedWorkersLocked: () -> Unit,
@@ -1091,9 +1316,13 @@ class SegmentedDownloadEngine(
     ): Job = launch(Dispatchers.Default) {
         var lastSessionBytes = 0L
         var lastTimeMs = System.currentTimeMillis()
-        var preScaleSpeedBps = 0L
-        var preScaleWorkers = targetConcurrency.get()
+        var baselineSpeedBps = 0L
+        var baselineWorkers = targetConcurrency.get()
+        var peakSpeedBps = 0L
+        var ticksSinceLastScale = 0
         var degradationTicks = 0
+        var scaleUpHalted = false
+        var triedClimb = false
 
         while (isActive) {
             delay(PROGRESS_INTERVAL_MS)
@@ -1106,41 +1335,67 @@ class SegmentedDownloadEngine(
             lastTimeMs = now
 
             if (deltaBytes > 0L) {
-                bandwidthEstimator.recordSample(deltaBytes, deltaMs * 1_000_000L)
+                val estBps = bandwidthEstimator.recordSample(deltaBytes, deltaMs * 1_000_000L)
+                hostProfileTracker.recordSample(host, speed.coerceAtLeast(estBps))
+            }
+            if (speed > peakSpeedBps) {
+                peakSpeedBps = speed
             }
 
             val currentWorkers = targetConcurrency.get()
+            val maxAllowed = adaptiveMaxWorkers.get().coerceIn(1, maxWorkers)
+
             if (now >= throttleCooldownUntilMs.get() && speed > 0L) {
-                if (currentWorkers > preScaleWorkers && preScaleSpeedBps > 0L && speed < (preScaleSpeedBps * 70L) / 100L) {
-                    // Server/network degraded after adding threads -> scale back down
+                ticksSinceLastScale++
+
+                val degraded = (currentWorkers > baselineWorkers && baselineSpeedBps > 0L && speed < (baselineSpeedBps * 75L) / 100L) ||
+                    (currentWorkers > 2 && peakSpeedBps > 0L && speed < (peakSpeedBps * 45L) / 100L)
+
+                if (degraded) {
+                    // Server/network degraded after adding threads or under soft throttling -> scale back down
                     degradationTicks++
                     if (degradationTicks >= 2) {
-                        targetConcurrency.updateAndGet { cur -> (cur - 1).coerceAtLeast(1) }
+                        val reduced = targetConcurrency.updateAndGet { cur -> (cur - 1).coerceAtLeast(1) }
+                        adaptiveMaxWorkers.updateAndGet { cap -> minOf(cap, reduced) }
                         throttleCooldownUntilMs.set(now + THROTTLE_COOLDOWN_MS)
-                        preScaleSpeedBps = 0L
+                        baselineSpeedBps = 0L
                         degradationTicks = 0
+                        ticksSinceLastScale = 0
+                        scaleUpHalted = true
                     }
                 } else {
                     degradationTicks = 0
-                    if (currentWorkers < maxWorkers) {
-                        var scaledUp = false
-                        chunkMutex.withLock {
-                            val hasIdleChunk = chunkList.any { !it.isComplete && !it.active && it.id !in deferredChunkIds }
-                            val splitChunk = if (!hasIdleChunk) {
-                                trySplitFastestSegment(chunkList, chunkSpeedsBps, excludedIds = deferredChunkIds)
-                            } else {
-                                null
-                            }
-                            if (hasIdleChunk || splitChunk != null) {
-                                preScaleSpeedBps = speed
-                                preScaleWorkers = currentWorkers
-                                targetConcurrency.updateAndGet { cur -> (cur + 1).coerceAtMost(maxWorkers) }
-                                wakeParkedWorkersLocked()
-                                scaledUp = true
-                            }
+
+                    if (ticksSinceLastScale >= SCALE_EVAL_TICKS) {
+                        if (baselineSpeedBps == 0L) {
+                            baselineSpeedBps = speed
+                            baselineWorkers = currentWorkers
                         }
-                        if (scaledUp) {
-                            preScaleSpeedBps = speed
+
+                        val speedClimbed = !triedClimb ||
+                            (baselineSpeedBps > 0L && speed >= (baselineSpeedBps * SCALE_CLIMB_NUMERATOR) / SCALE_CLIMB_DENOMINATOR)
+
+                        if (!speedClimbed) {
+                            scaleUpHalted = true
+                        }
+
+                        if (!scaleUpHalted && currentWorkers < maxAllowed) {
+                            chunkMutex.withLock {
+                                val hasIdleChunk = chunkList.any { !it.isComplete && !it.active && it.id !in deferredChunkIds }
+                                val splitChunk = if (!hasIdleChunk) {
+                                    trySplitFastestSegment(chunkList, chunkSpeedsBps, excludedIds = deferredChunkIds)
+                                } else {
+                                    null
+                                }
+                                if (hasIdleChunk || splitChunk != null) {
+                                    baselineSpeedBps = speed
+                                    baselineWorkers = currentWorkers
+                                    targetConcurrency.updateAndGet { cur -> (cur + 1).coerceAtMost(maxAllowed) }
+                                    wakeParkedWorkersLocked()
+                                    ticksSinceLastScale = 0
+                                    triedClimb = true
+                                }
+                            }
                         }
                     }
                 }

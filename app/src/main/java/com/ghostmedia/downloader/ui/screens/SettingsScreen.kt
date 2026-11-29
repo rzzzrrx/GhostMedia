@@ -88,10 +88,37 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.primary
                 )
 
-                Text("Default Connections per File: ${settings.defaultThreads}")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (settings.defaultThreads <= 0) {
+                            "Default Connections per File: Auto"
+                        } else {
+                            "Default Connections per File: ${settings.defaultThreads}"
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = settings.defaultThreads <= 0,
+                        onClick = { onThreadsChange(0) },
+                        label = { Text("Auto") }
+                    )
+                }
+                Text(
+                    text = if (settings.defaultThreads <= 0) {
+                        "Probes host & bandwidth on start and adapts connections dynamically"
+                    } else {
+                        "Manual override (tap Auto to restore automatic scaling)"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Slider(
-                    value = settings.defaultThreads.toFloat(),
-                    onValueChange = { onThreadsChange(it.toInt()) },
+                    value = (if (settings.defaultThreads <= 0) 8 else settings.defaultThreads).toFloat(),
+                    onValueChange = { onThreadsChange(it.toInt().coerceIn(1, 16)) },
                     valueRange = 1f..16f,
                     steps = 14
                 )

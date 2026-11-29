@@ -55,7 +55,7 @@ data class AddDialogState(
     val probeError: String? = null,
     val resolvedItems: List<ResolvedMedia> = emptyList(),
     val editableFileName: String = "",
-    val threadCount: Int = 8,
+    val threadCount: Int = AppSettings.AUTO_THREADS,
     val autoConvert: Boolean = true,
     val audioFormat: AudioFormat = AudioFormat.COPY,
     val bitrateKbps: Int = 192,
@@ -378,7 +378,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateDialogThreads(threads: Int) {
-        _addDialog.value = _addDialog.value.copy(threadCount = threads.coerceIn(1, 16))
+        _addDialog.value = _addDialog.value.copy(threadCount = threads.coerceIn(0, 16))
     }
 
     fun updateDialogAutoConvert(enabled: Boolean) {

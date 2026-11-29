@@ -374,7 +374,7 @@ private fun DownloadTaskCard(
                                 shape = RoundedCornerShape(6.dp)
                             ) {
                                 Text(
-                                    text = "${task.threadCount}T",
+                                    text = if (task.threadCount <= 0) "AUTO" else "${task.threadCount}T",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)

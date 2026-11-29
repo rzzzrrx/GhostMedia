@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.map
 private val Context.dataStore by preferencesDataStore(name = "ghost_media_settings")
 
 data class AppSettings(
-    val defaultThreads: Int = 8,
+    val defaultThreads: Int = AUTO_THREADS,
     val maxConcurrentDownloads: Int = 3,
     val defaultAutoConvert: Boolean = true,
     val defaultAudioFormat: AudioFormat = AudioFormat.COPY,
@@ -37,6 +37,7 @@ data class AppSettings(
     }
 
     companion object {
+        const val AUTO_THREADS = 0
         const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
@@ -70,7 +71,7 @@ class SettingsRepository(private val context: Context) {
         val proxyTypeName = prefs[Keys.PROXY_TYPE] ?: ProxyType.NONE.name
         val proxyType = runCatching { ProxyType.valueOf(proxyTypeName) }.getOrDefault(ProxyType.NONE)
         AppSettings(
-            defaultThreads = (prefs[Keys.DEFAULT_THREADS] ?: 8).coerceIn(1, 16),
+            defaultThreads = (prefs[Keys.DEFAULT_THREADS] ?: AppSettings.AUTO_THREADS).coerceIn(0, 16),
             maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 6),
             defaultAutoConvert = prefs[Keys.AUTO_CONVERT] ?: true,
             defaultAudioFormat = format,
@@ -93,7 +94,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun updateThreads(threads: Int) {
-        context.dataStore.edit { it[Keys.DEFAULT_THREADS] = threads.coerceIn(1, 16) }
+        context.dataStore.edit { it[Keys.DEFAULT_THREADS] = threads.coerceIn(0, 16) }
     }
 
     suspend fun updateMaxConcurrent(count: Int) {

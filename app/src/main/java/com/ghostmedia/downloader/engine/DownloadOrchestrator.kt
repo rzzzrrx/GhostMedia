@@ -63,7 +63,7 @@ data class EnqueueOptions(
     val password: String? = null,
     val customFileName: String? = null,
     val customHeaders: Map<String, String> = emptyMap(),
-    val threadCount: Int = 8,
+    val threadCount: Int = 0,
     val startPaused: Boolean = false,
     val autoConvertToAudio: Boolean = true,
     val audioFormat: AudioFormat = AudioFormat.COPY,

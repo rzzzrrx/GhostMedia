@@ -458,14 +458,38 @@ fun AddDownloadDialog(
                     }
                 }
 
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (state.threadCount <= 0) {
+                                "Connections (Threads): Auto"
+                            } else {
+                                "Connections (Threads): ${state.threadCount}"
+                            },
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        FilterChip(
+                            selected = state.threadCount <= 0,
+                            onClick = { onThreadsChange(0) },
+                            label = { Text("Auto") }
+                        )
+                    }
                     Text(
-                        text = "Connections (Threads): ${state.threadCount}",
-                        style = MaterialTheme.typography.labelLarge
+                        text = if (state.threadCount <= 0) {
+                            "Probes host & bandwidth; adjusts threads automatically"
+                        } else {
+                            "Manual override (tap Auto to restore automatic scaling)"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Slider(
-                        value = state.threadCount.toFloat(),
-                        onValueChange = { onThreadsChange(it.toInt()) },
+                        value = (if (state.threadCount <= 0) 8 else state.threadCount).toFloat(),
+                        onValueChange = { onThreadsChange(it.toInt().coerceIn(1, 16)) },
                         valueRange = 1f..16f,
                         steps = 14
                     )

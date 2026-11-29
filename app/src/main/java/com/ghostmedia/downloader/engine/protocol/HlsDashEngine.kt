@@ -460,7 +460,7 @@ class HlsDashDownloader(
             val totalBytesDownloaded = AtomicLong(0L)
             val nextIdx = AtomicInteger(0)
             val keyMutex = Mutex()
-            val workers = threadCount.coerceIn(1, 8)
+            val workers = if (threadCount <= 0) 4 else threadCount.coerceIn(1, 8)
 
             coroutineScope {
                 val jobs = (0 until workers).map {
@@ -735,7 +735,7 @@ class HlsDashDownloader(
             val nextIdx = AtomicInteger(0)
             val totalBytes = AtomicLong(0L)
             val doneCount = AtomicInteger(0)
-            val workers = threadCount.coerceIn(1, 8)
+            val workers = if (threadCount <= 0) 4 else threadCount.coerceIn(1, 8)
 
             coroutineScope {
                 val jobs = (0 until workers).map {
