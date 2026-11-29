@@ -11,7 +11,6 @@ import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,6 +19,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.URI
@@ -63,9 +64,9 @@ enum class YtDlpQualityPreset(
     val isAudioOnly: Boolean = false
 ) {
     BEST("best", "Best", "bestvideo+bestaudio/best"),
-    P1080("1080p", "1080p", "bestvideo[height<=1080]+bestaudio/best[height<=1080]"),
-    P720("720p", "720p", "bestvideo[height<=720]+bestaudio/best[height<=720]"),
-    P480("480p", "480p", "bestvideo[height<=480]+bestaudio/best[height<=480]"),
+    P1080("1080p", "1080p", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"),
+    P720("720p", "720p", "bestvideo[height<=720]+bestaudio/best[height<=720]/best"),
+    P480("480p", "480p", "bestvideo[height<=480]+bestaudio/best[height<=480]/best"),
     AUDIO_ONLY("bestaudio", "Audio Only", "bestaudio/best", isAudioOnly = true);
 
     fun toQualityOption(): StreamQualityOption = StreamQualityOption(
@@ -83,7 +84,7 @@ enum class YtDlpQualityPreset(
  */
 class YtDlpEngine(
     private val context: Context,
-    private val readyDeferred: CompletableDeferred<Unit> = CompletableDeferred<Unit>().apply { complete(Unit) },
+    private val readyInitializer: suspend () -> Unit = {},
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val resolutionTimeoutMs: Long = DEFAULT_RESOLUTION_TIMEOUT_MS,
     private val logger: (isError: Boolean, message: String) -> Unit = { isError, message ->
@@ -105,9 +106,17 @@ class YtDlpEngine(
 ) {
     private val execScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeProcesses = ConcurrentHashMap<String, String>()
+    private val readyMutex = Mutex()
+    @Volatile
+    private var isReady = false
 
     suspend fun ensureReady() {
-        readyDeferred.await()
+        if (isReady) return
+        readyMutex.withLock {
+            if (isReady) return
+            readyInitializer()
+            isReady = true
+        }
     }
 
     fun getActiveVersion(): String? = versionProvider(context.applicationContext)

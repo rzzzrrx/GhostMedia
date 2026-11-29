@@ -681,6 +681,11 @@ class LinkResolver(
                 "opus" -> "audio/opus"
                 "flac" -> "audio/flac"
                 "wav" -> "audio/wav"
+                "vtt" -> "text/vtt"
+                "srt" -> "application/x-subrip"
+                "ass", "ssa" -> "text/x-ssa"
+                "lrc" -> "text/plain"
+                "ttml" -> "application/ttml+xml"
                 else -> null
             }
         }

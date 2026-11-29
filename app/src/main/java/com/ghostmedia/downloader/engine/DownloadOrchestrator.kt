@@ -106,6 +106,10 @@ class DownloadOrchestrator(
 
     val downloads: Flow<List<DownloadTaskEntity>> = dao.observeAll()
 
+    init {
+        scope.launch { cleanupOrphanedStagingDirs() }
+    }
+
     suspend fun detectAutoProxy(): ProxyDetectionResult = withContext(Dispatchers.IO) {
         proxyAutoDetector.detect(probeLocalhost = true)
     }
@@ -121,8 +125,25 @@ class DownloadOrchestrator(
         return yt.updateToNightly()
     }
 
+    private fun ytDlpStagingRoot(): File = File(context.filesDir, "ytdlp_staging")
+
     private fun ytDlpStagingDir(taskId: String): File =
-        File(context.filesDir, "ytdlp_staging/$taskId")
+        File(ytDlpStagingRoot(), taskId)
+
+    internal suspend fun cleanupOrphanedStagingDirs() = withContext(Dispatchers.IO) {
+        runCatching {
+            val root = ytDlpStagingRoot()
+            if (!root.exists() || !root.isDirectory) return@runCatching
+            val retainedTaskIds = dao.getByStatuses(RETAINED_STAGING_STATUSES)
+                .map { it.id }
+                .toHashSet()
+            root.listFiles()?.forEach { child ->
+                if (child.name !in retainedTaskIds) {
+                    child.deleteRecursively()
+                }
+            }
+        }
+    }
 
     private fun resolveTaskNetwork(
         settings: AppSettings,
@@ -615,7 +636,16 @@ class DownloadOrchestrator(
     }
 
     fun clearFinished() {
-        scope.launch { dao.clearFinished() }
+        scope.launch {
+            runCatching {
+                val finished = dao.getByStatuses(FINISHED_STATUSES)
+                finished.forEach { task ->
+                    ytDlpStagingDir(task.id).deleteRecursively()
+                }
+            }
+            dao.clearFinished()
+            cleanupOrphanedStagingDirs()
+        }
     }
 
     private suspend fun scheduleNextQueuedTasks() {
@@ -697,7 +727,7 @@ class DownloadOrchestrator(
             }.getOrDefault(emptyList())
 
             var targetFile = File(currentTask.outputFilePath)
-            val extraExportFiles = mutableListOf<File>()
+            val extraExportEntries = mutableListOf<Pair<File, DownloadCategory>>()
 
             val onProgressSnapshot: suspend (DownloadProgressSnapshot) -> Unit = { snapshot ->
                 val now = System.currentTimeMillis()
@@ -794,23 +824,32 @@ class DownloadOrchestrator(
                     val primaryMoved = movedMediaFiles.maxByOrNull { it.length() }
                         ?: throw IllegalStateException("No finalized media file produced by yt-dlp")
                     targetFile = primaryMoved
-                    extraExportFiles.addAll(movedMediaFiles.filter { it.absolutePath != primaryMoved.absolutePath })
+                    val primaryMime = LinkResolver.guessMimeFromFileName(primaryMoved.name) ?: "video/mp4"
+                    val primaryCategory = LinkResolver.classifyCategory(primaryMoved.name, primaryMime)
+                    movedMediaFiles
+                        .filter { it.absolutePath != primaryMoved.absolutePath }
+                        .forEach { extraMedia ->
+                            val extraMime = LinkResolver.guessMimeFromFileName(extraMedia.name)
+                            extraExportEntries.add(
+                                extraMedia to LinkResolver.classifyCategory(extraMedia.name, extraMime)
+                            )
+                        }
 
                     val primaryParent = primaryMoved.parentFile
                     if (primaryParent != null) {
                         ytResult.subtitleFiles.forEach { subSrc ->
                             val subDest = uniqueFile(primaryParent, subSrc.name)
                             moveOrCopyFile(subSrc, subDest)
+                            extraExportEntries.add(subDest to primaryCategory)
                         }
                     }
                     stagingDir.deleteRecursively()
 
-                    val finalMime = LinkResolver.guessMimeFromFileName(primaryMoved.name) ?: "video/mp4"
                     val latestBeforeExport = dao.getById(taskId) ?: currentTask
                     dao.update(
                         latestBeforeExport.copy(
                             fileName = primaryMoved.name,
-                            mimeType = finalMime,
+                            mimeType = primaryMime,
                             outputFilePath = primaryMoved.absolutePath
                         )
                     )
@@ -872,16 +911,17 @@ class DownloadOrchestrator(
                 dao.update(latest)
             }
 
-            // Export video/file to custom folder if chosen, otherwise public MediaStore Downloads/GhostMedia/{Videos,Musics,Others}
+            // Export video/file (+ playlist items & subtitles) to custom folder if chosen, otherwise MediaStore
             val latestProtocolConfig = runCatching {
                 json.decodeFromString<ProtocolDownloadConfig>(latest.protocolMetadataJson)
             }.getOrNull()
             val customFolderUri = latestProtocolConfig?.customFolderUri
-            (listOf(targetFile) + extraExportFiles).forEach { fileToExport ->
+            val primaryExportCategory = LinkResolver.classifyCategory(latest.fileName, latest.mimeType)
+            val exportEntries = listOf(targetFile to primaryExportCategory) + extraExportEntries
+            exportEntries.forEach { (fileToExport, exportCategory) ->
                 val fileMime = LinkResolver.guessMimeFromFileName(fileToExport.name)
                     ?: latest.mimeType
                     ?: "application/octet-stream"
-                val fileCategory = LinkResolver.classifyCategory(fileToExport.name, fileMime)
                 val exportedCustom = if (!customFolderUri.isNullOrBlank()) {
                     MediaStoreHelper.exportToTreeUri(
                         context = context,
@@ -898,7 +938,7 @@ class DownloadOrchestrator(
                         sourceFile = fileToExport,
                         mimeType = fileMime,
                         isAudio = false,
-                        category = fileCategory
+                        category = exportCategory
                     )
                 }
             }
@@ -1019,5 +1059,21 @@ class DownloadOrchestrator(
             counter++
         }
         return candidate
+    }
+
+    companion object {
+        private val RETAINED_STAGING_STATUSES = listOf(
+            DownloadStatus.QUEUED,
+            DownloadStatus.RESOLVING,
+            DownloadStatus.DOWNLOADING,
+            DownloadStatus.PAUSED,
+            DownloadStatus.CONVERTING,
+            DownloadStatus.FAILED
+        )
+        private val FINISHED_STATUSES = listOf(
+            DownloadStatus.COMPLETED,
+            DownloadStatus.FAILED,
+            DownloadStatus.CANCELED
+        )
     }
 }

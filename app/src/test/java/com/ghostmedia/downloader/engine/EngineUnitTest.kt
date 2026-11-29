@@ -1,9 +1,12 @@
 package com.ghostmedia.downloader.engine
 
+import com.ghostmedia.downloader.data.db.DownloadDao
+import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.AudioConversionRequest
 import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.data.model.DownloadCategory
+import com.ghostmedia.downloader.data.model.DownloadStatus
 import com.ghostmedia.downloader.data.model.ProxyConfig
 import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.model.SourceType
@@ -34,9 +37,12 @@ import com.ghostmedia.downloader.engine.resolver.MegaCrypto
 import com.ghostmedia.downloader.engine.resolver.toHex
 import com.ghostmedia.downloader.util.BatchUrlParser
 import com.ghostmedia.downloader.util.ClipboardLinkDetector
-import kotlinx.coroutines.CompletableDeferred
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import okhttp3.Headers
@@ -1716,7 +1722,9 @@ class EngineUnitTest {
         assertFalse(directAutoOpts.any { it.first == "--yes-playlist" })
         assertTrue(directAutoOpts.any { it.first == "--proxy" && it.second == "" })
         assertTrue(directAutoOpts.any { it.first == "--concurrent-fragments" && it.second == "4" })
-        assertTrue(directAutoOpts.any { it.first == "-f" && it.second == "bestvideo[height<=1080]+bestaudio/best[height<=1080]" })
+        assertTrue(directAutoOpts.any { it.first == "-f" && it.second == "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best" })
+        assertEquals("bestvideo[height<=720]+bestaudio/best[height<=720]/best", YtDlpEngine.resolveFormatSelector("720p"))
+        assertEquals("bestvideo[height<=480]+bestaudio/best[height<=480]/best", YtDlpEngine.resolveFormatSelector("480p"))
         assertTrue(directAutoOpts.any { it.first == "--merge-output-format" && it.second == "mp4" })
 
         val playlistProxyOpts = YtDlpEngine.buildDownloadOptionPairs(
@@ -1795,10 +1803,9 @@ class EngineUnitTest {
         val snapshots = mutableListOf<DownloadProgressSnapshot>()
 
         try {
-            val context = io.mockk.mockk<android.content.Context>(relaxed = true)
+            val context = mockk<android.content.Context>(relaxed = true)
             val engine = YtDlpEngine(
                 context = context,
-                readyDeferred = CompletableDeferred<Unit>().apply { complete(Unit) },
                 logger = { _, msg -> synchronized(logs) { logs.add(msg) } },
                 requestExecutor = { _, processId, callback ->
                     assertTrue(processId.startsWith("yt_task1_"))
@@ -1848,13 +1855,12 @@ class EngineUnitTest {
     fun `yt-dlp surfaces real stderr on failure and destroys process on cancellation or timeout`() = runTest {
         val tmpDir = Files.createTempDirectory("ghost_yt_fail_cancel").toFile()
         try {
-            val context = io.mockk.mockk<android.content.Context>(relaxed = true)
+            val context = mockk<android.content.Context>(relaxed = true)
             val destroyedIds = mutableListOf<String>()
 
             // 1. Real stderr surfaced immediately on failure
             val failEngine = YtDlpEngine(
                 context = context,
-                readyDeferred = CompletableDeferred<Unit>().apply { complete(Unit) },
                 requestExecutor = { _, _, callback ->
                     callback(0f, -1L, "WARNING: [youtube] Falling back")
                     callback(0f, -1L, "ERROR: [youtube] abc123: Video unavailable")
@@ -1881,7 +1887,6 @@ class EngineUnitTest {
             // 2. Resolution timeout invokes destroyProcessById and fails fast
             val timeoutEngine = YtDlpEngine(
                 context = context,
-                readyDeferred = CompletableDeferred<Unit>().apply { complete(Unit) },
                 resolutionTimeoutMs = 80L,
                 requestExecutor = { _, _, _ ->
                     Thread.sleep(500L)
@@ -1908,7 +1913,6 @@ class EngineUnitTest {
             // 3. Cancellation destroys active processId immediately
             val cancelEngine = YtDlpEngine(
                 context = context,
-                readyDeferred = CompletableDeferred<Unit>().apply { complete(Unit) },
                 resolutionTimeoutMs = 10_000L,
                 requestExecutor = { _, _, callback ->
                     callback(0f, -1L, "[youtube] Extracting URL")
@@ -1929,6 +1933,77 @@ class EngineUnitTest {
             delay(50L)
             job.cancelAndJoin()
             assertTrue(destroyedIds.any { it.startsWith("yt_cancel_task_") })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `yt-dlp ensureReady retries after transient init failure and subtitle mime types resolve`() = runTest {
+        val attempts = AtomicInteger(0)
+        val context = mockk<android.content.Context>(relaxed = true)
+        val engine = YtDlpEngine(
+            context = context,
+            readyInitializer = {
+                if (attempts.incrementAndGet() == 1) {
+                    throw IOException("Transient init failure")
+                }
+            }
+        )
+
+        var firstErr: Throwable? = null
+        try {
+            engine.ensureReady()
+        } catch (t: Throwable) {
+            firstErr = t
+        }
+        assertNotNull(firstErr)
+        assertEquals(1, attempts.get())
+
+        // Second call retries and succeeds, then third call is cached as ready
+        engine.ensureReady()
+        engine.ensureReady()
+        assertEquals(2, attempts.get())
+
+        assertEquals("text/vtt", LinkResolver.guessMimeFromFileName("video.en.vtt"))
+        assertEquals("application/x-subrip", LinkResolver.guessMimeFromFileName("video.en.srt"))
+    }
+
+    @Test
+    fun `orchestrator staging cleanup retains active or retryable tasks and removes orphaned dirs`() = runTest {
+        val tmpDir = Files.createTempDirectory("ghost_staging_sweep").toFile()
+        try {
+            val stagingRoot = File(tmpDir, "ytdlp_staging").apply { mkdirs() }
+            val activeDir = File(stagingRoot, "active_task").apply { mkdirs(); File(this, "part.tmp").writeText("a") }
+            val failedDir = File(stagingRoot, "failed_task").apply { mkdirs(); File(this, "part.tmp").writeText("b") }
+            val orphanDir = File(stagingRoot, "orphan_task").apply { mkdirs(); File(this, "part.tmp").writeText("c") }
+            val completedDir = File(stagingRoot, "completed_task").apply { mkdirs(); File(this, "part.tmp").writeText("d") }
+
+            val context = mockk<android.content.Context>(relaxed = true)
+            every { context.filesDir } returns tmpDir
+
+            val dao = mockk<DownloadDao>(relaxed = true)
+            every { dao.observeAll() } returns flowOf(emptyList())
+            coEvery { dao.getByStatuses(any()) } returns listOf(
+                DownloadTaskEntity(id = "active_task", originalUrl = "https://youtu.be/a", fileName = "a", status = DownloadStatus.PAUSED),
+                DownloadTaskEntity(id = "failed_task", originalUrl = "https://youtu.be/b", fileName = "b", status = DownloadStatus.FAILED)
+            )
+
+            val orchestrator = DownloadOrchestrator(
+                context = context,
+                dao = dao,
+                settingsRepository = mockk(relaxed = true),
+                linkResolver = LinkResolver(OkHttpClient()),
+                downloadEngine = SegmentedDownloadEngine(OkHttpClient()),
+                ffmpegConverter = FfmpegAudioConverter()
+            )
+
+            orchestrator.cleanupOrphanedStagingDirs()
+
+            assertTrue(activeDir.exists())
+            assertTrue(failedDir.exists())
+            assertFalse(orphanDir.exists())
+            assertFalse(completedDir.exists())
         } finally {
             tmpDir.deleteRecursively()
         }

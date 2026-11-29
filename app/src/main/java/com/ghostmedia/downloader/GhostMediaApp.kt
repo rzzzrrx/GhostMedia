@@ -17,11 +17,13 @@ import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
 class GhostMediaApp : Application() {
@@ -41,25 +43,34 @@ class GhostMediaApp : Application() {
     lateinit var orchestrator: DownloadOrchestrator
         private set
 
-    val ytDlpReady = CompletableDeferred<Unit>()
+    private val ytDlpInitMutex = Mutex()
+    @Volatile
+    private var ytDlpInitialized = false
 
     @Volatile
     private var cachedUserAgent: String = AppSettings.DEFAULT_USER_AGENT
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    suspend fun ensureYtDlpReady() {
+        if (ytDlpInitialized) return
+        ytDlpInitMutex.withLock {
+            if (ytDlpInitialized) return
+            withContext(Dispatchers.IO) {
+                YoutubeDL.getInstance().init(this@GhostMediaApp)
+                FFmpeg.getInstance().init(this@GhostMediaApp)
+            }
+            ytDlpInitialized = true
+            val ver = runCatching { YoutubeDL.getInstance().version(this@GhostMediaApp) }.getOrNull()
+            Log.d(YtDlpEngine.LOG_TAG, "Initialized YoutubeDL + FFmpeg (version=${ver ?: "bundled"})")
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
 
         appScope.launch {
-            try {
-                YoutubeDL.getInstance().init(this@GhostMediaApp)
-                FFmpeg.getInstance().init(this@GhostMediaApp)
-                ytDlpReady.complete(Unit)
-                val ver = runCatching { YoutubeDL.getInstance().version(this@GhostMediaApp) }.getOrNull()
-                Log.d(YtDlpEngine.LOG_TAG, "Initialized YoutubeDL + FFmpeg (version=${ver ?: "bundled"})")
-            } catch (t: Throwable) {
-                Log.e(YtDlpEngine.LOG_TAG, "Failed to initialize YoutubeDL / FFmpeg", t)
-                ytDlpReady.completeExceptionally(t)
+            runCatching { ensureYtDlpReady() }.onFailure { t ->
+                Log.e(YtDlpEngine.LOG_TAG, "Initial YoutubeDL / FFmpeg init failed; will retry on demand", t)
             }
         }
 
@@ -84,7 +95,7 @@ class GhostMediaApp : Application() {
         val hlsDashDownloader = HlsDashDownloader(httpClient, segmentedEngine)
         val ytDlpEngine = YtDlpEngine(
             context = this,
-            readyDeferred = ytDlpReady
+            readyInitializer = ::ensureYtDlpReady
         )
 
         orchestrator = DownloadOrchestrator(
