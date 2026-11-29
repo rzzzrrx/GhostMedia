@@ -468,7 +468,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         val category = inferDialogCategory(state)
         viewModelScope.launch {
-            settingsRepository.updateLastFolder(category, state.customFolderUri)
+            settingsRepo.updateLastFolder(category, state.customFolderUri)
         }
 
         if (state.isBatchMode) {

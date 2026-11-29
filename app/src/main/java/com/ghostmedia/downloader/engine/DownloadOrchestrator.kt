@@ -713,10 +713,10 @@ class DownloadOrchestrator(
             // Export video/file to custom folder if chosen, otherwise public MediaStore Downloads/GhostMedia/{Videos,Musics,Others}
             val latest = dao.getById(taskId) ?: currentTask
             val category = LinkResolver.classifyCategory(latest.fileName, latest.mimeType)
-            val protocolConfig = latest.protocolConfigJson?.let {
-                runCatching { json.decodeFromString<ProtocolDownloadConfig>(it) }.getOrNull()
-            }
-            val customFolderUri = protocolConfig?.customFolderUri
+            val latestProtocolConfig = runCatching {
+                json.decodeFromString<ProtocolDownloadConfig>(latest.protocolMetadataJson)
+            }.getOrNull()
+            val customFolderUri = latestProtocolConfig?.customFolderUri
             val exportedCustom = if (!customFolderUri.isNullOrBlank()) {
                 MediaStoreHelper.exportToTreeUri(
                     context = context,

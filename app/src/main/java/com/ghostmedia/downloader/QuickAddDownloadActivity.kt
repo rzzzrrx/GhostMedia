@@ -45,26 +45,26 @@ class QuickAddDownloadActivity : ComponentActivity() {
                     AddDownloadDialog(
                         state = addDialog,
                         onDismiss = {
-                            viewModel.dismissAddDialog()
+                            viewModel.closeAddDialog()
                             finish()
                         },
-                        onBatchModeChange = viewModel::setBatchMode,
-                        onBatchTextChange = viewModel::updateBatchUrlsText,
-                        onToggleBatchItem = viewModel::toggleBatchItemSelection,
-                        onPasteFromClipboard = { text -> viewModel.pasteIntoDialog(text) },
+                        onBatchModeChange = viewModel::updateDialogBatchMode,
+                        onBatchTextChange = viewModel::updateDialogBatchText,
+                        onToggleBatchItem = viewModel::toggleBatchItemSelected,
+                        onPasteFromClipboard = { text -> viewModel.pasteIntoDialogFromClipboardText(text) },
                         onUrlChange = viewModel::updateDialogUrl,
                         onPasswordChange = viewModel::updateDialogPassword,
                         onFileNameChange = viewModel::updateDialogFileName,
-                        onProbe = viewModel::probeDialogUrl,
+                        onProbe = viewModel::probeCurrentUrl,
                         onThreadsChange = viewModel::updateDialogThreads,
                         onAutoConvertChange = viewModel::updateDialogAutoConvert,
-                        onFormatChange = viewModel::updateDialogFormat,
+                        onFormatChange = viewModel::updateDialogAudioFormat,
                         onBitrateChange = viewModel::updateDialogBitrate,
                         onDeleteOriginalChange = viewModel::updateDialogDeleteOriginal,
                         onQualityChange = viewModel::updateDialogQuality,
                         onSubtitlesChange = viewModel::updateDialogSubtitles,
                         onPlaylistChange = viewModel::updateDialogPlaylist,
-                        onLiveDurationChange = viewModel::updateDialogLiveDuration,
+                        onLiveDurationChange = viewModel::updateDialogLiveDurationMinutes,
                         onExpectedHashChange = viewModel::updateDialogExpectedHash,
                         onHashAlgorithmChange = viewModel::updateDialogHashAlgorithm,
                         onProxyModeChange = viewModel::updateDialogProxyMode,
@@ -74,13 +74,13 @@ class QuickAddDownloadActivity : ComponentActivity() {
                         onCustomProxyUsernameChange = viewModel::updateDialogCustomProxyUsername,
                         onCustomProxyPasswordChange = viewModel::updateDialogCustomProxyPassword,
                         onAutoDetectProxy = viewModel::autoDetectDialogProxy,
-                        onFolderChange = viewModel::updateDialogFolder,
+                        onFolderChange = viewModel::updateDialogFolderUri,
                         onStartNow = {
-                            viewModel.confirmAddDialog(startImmediately = true)
+                            viewModel.submitDownload(startPaused = false)
                             submittedStatus = "Download started"
                         },
                         onQueuePaused = {
-                            viewModel.confirmAddDialog(startImmediately = false)
+                            viewModel.submitDownload(startPaused = true)
                             submittedStatus = "Added to queue"
                         }
                     )
