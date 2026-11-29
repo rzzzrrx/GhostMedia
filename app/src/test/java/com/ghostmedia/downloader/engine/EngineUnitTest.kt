@@ -4,11 +4,15 @@ import com.ghostmedia.downloader.data.model.AudioConversionRequest
 import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.data.model.DownloadCategory
+import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.engine.browser.AdBlocker
 import com.ghostmedia.downloader.engine.download.ChunkHttpException
 import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
+import com.ghostmedia.downloader.engine.protocol.DashParser
+import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
+import com.ghostmedia.downloader.engine.protocol.HlsParser
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.MegaCrypto
 import com.ghostmedia.downloader.engine.resolver.toHex
@@ -26,8 +30,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
 import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.util.Base64
@@ -624,5 +634,176 @@ class EngineUnitTest {
             server1.shutdown()
             server2.shutdown()
         }
+    }
+
+    @Test
+    fun `hls parser extracts master qualities and vod vs live media segments`() {
+        val master = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720
+            low/prog.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080
+            high/prog.m3u8
+        """.trimIndent()
+        val qualities = HlsParser.parseMasterPlaylist("https://cdn.example.com/live/master.m3u8", master)
+        assertEquals(2, qualities.size)
+        assertEquals(1080, qualities[0].height)
+        assertEquals("https://cdn.example.com/live/high/prog.m3u8", qualities[0].url)
+
+        val vod = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-MAP:URI="init.mp4"
+            #EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example.com/key.bin",IV=0x00000000000000000000000000000001
+            #EXTINF:6.0,
+            seg1.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val parsedVod = HlsParser.parseMediaPlaylist("https://cdn.example.com/live/high/prog.m3u8", vod)
+        assertFalse(parsedVod.isLive)
+        assertEquals("https://cdn.example.com/live/high/init.mp4", parsedVod.initSegmentUrl)
+        assertEquals(1, parsedVod.segments.size)
+        assertEquals("https://cdn.example.com/live/high/seg1.ts", parsedVod.segments[0].url)
+        assertEquals("https://cdn.example.com/key.bin", parsedVod.segments[0].keyUri)
+
+        val live = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:4
+            #EXTINF:4.0,
+            chunk_101.ts
+        """.trimIndent()
+        assertTrue(HlsParser.parseMediaPlaylist("https://cdn.example.com/live.m3u8", live).isLive)
+    }
+
+    @Test
+    fun `dash parser extracts quality options and segment template URLs`() {
+        val mpd = """
+            <MPD mediaPresentationDuration="PT12S">
+              <Period>
+                <AdaptationSet contentType="video" mimeType="video/mp4">
+                  <Representation id="v720" width="1280" height="720" bandwidth="2500000">
+                    <SegmentTemplate initialization="init_${'$'}RepresentationID${'$'}.mp4" media="seg_${'$'}RepresentationID${'$'}_${'$'}Number${'$'}.m4s" startNumber="1" timescale="1" duration="6"/>
+                  </Representation>
+                </AdaptationSet>
+                <AdaptationSet contentType="audio" mimeType="audio/mp4">
+                  <Representation id="a128" bandwidth="128000">
+                    <BaseURL>audio.m4a</BaseURL>
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+
+        val qualities = DashParser.parseMpdQualities("https://cdn.example.com/dash/manifest.mpd", mpd)
+        assertEquals(1, qualities.size)
+        assertEquals(720, qualities[0].height)
+        assertEquals("dash_audio:a128", qualities[0].audioUrl)
+
+        val plan = DashParser.buildTrackPlans(
+            "https://cdn.example.com/dash/manifest.mpd",
+            mpd,
+            qualities[0].id,
+            qualities[0].audioUrl
+        )
+        assertEquals("https://cdn.example.com/dash/init_v720.mp4", plan.video?.initUrl)
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/dash/seg_v720_1.m4s",
+                "https://cdn.example.com/dash/seg_v720_2.m4s"
+            ),
+            plan.video?.segmentUrls
+        )
+        assertEquals("https://cdn.example.com/dash/audio.m4a", plan.audio?.directBaseUrl)
+    }
+
+    @Test
+    fun `ftp engine parses urls, pasv replies, and downloads with REST resume`() = runTest {
+        val target = FtpDownloadEngine.parseFtpUrl("ftp://user:pass@files.example.com:2121/pub/video.bin")
+        assertEquals("files.example.com", target.host)
+        assertEquals(2121, target.port)
+        assertEquals("user", target.username)
+        assertEquals("pass", target.password)
+        assertEquals("/pub/video.bin", target.remotePath)
+
+        val pasv = FtpDownloadEngine.parsePasvEndpoint("Entering Passive Mode (127,0,0,1,19,136).")
+        assertEquals("127.0.0.1" to (19 * 256 + 136), pasv)
+
+        val payload = ByteArray(128 * 1024) { ((it * 7) and 0xFF).toByte() }
+        val ctrlServer = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val dataServer = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val dataPort = dataServer.localPort
+        val p1 = dataPort ushr 8
+        val p2 = dataPort and 0xFF
+        val serverThread = Thread {
+            ctrlServer.accept().use { ctrl ->
+                val reader = BufferedReader(InputStreamReader(ctrl.getInputStream()))
+                val writer = BufferedWriter(OutputStreamWriter(ctrl.getOutputStream()))
+                fun send(line: String) {
+                    writer.write("$line\r\n")
+                    writer.flush()
+                }
+                send("220 MockFTP Ready")
+                var restOffset = 0
+                while (true) {
+                    val cmd = reader.readLine() ?: break
+                    when {
+                        cmd.startsWith("USER") -> send("331 Password required")
+                        cmd.startsWith("PASS") -> send("230 Logged in")
+                        cmd.startsWith("TYPE") -> send("200 Type set to I")
+                        cmd.startsWith("SIZE") -> send("213 ${payload.size}")
+                        cmd.startsWith("PASV") -> send("227 Entering Passive Mode (127,0,0,1,$p1,$p2)")
+                        cmd.startsWith("REST") -> {
+                            restOffset = cmd.substringAfter(' ').trim().toInt()
+                            send("350 Restarting at $restOffset")
+                        }
+                        cmd.startsWith("RETR") -> {
+                            send("150 Opening binary data connection")
+                            dataServer.accept().use { dataSock ->
+                                dataSock.getOutputStream().write(payload, restOffset, payload.size - restOffset)
+                                dataSock.getOutputStream().flush()
+                            }
+                            send("226 Transfer complete")
+                        }
+                        cmd.startsWith("QUIT") -> {
+                            send("221 Goodbye")
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        serverThread.start()
+
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_ftp_test").toFile()
+            val outFile = File(tmpDir, "video.bin")
+            // Pre-populate first 32 KB to verify REST offset resume
+            val resumeAt = 32 * 1024
+            outFile.writeBytes(payload.copyOfRange(0, resumeAt))
+
+            val ftp = FtpDownloadEngine()
+            ftp.download(
+                url = "ftp://user:pass@127.0.0.1:${ctrlServer.localPort}/pub/video.bin",
+                outputFile = outFile,
+                resumeOffset = resumeAt.toLong()
+            ) {}
+
+            assertArrayEquals(payload, outFile.readBytes())
+            tmpDir.deleteRecursively()
+        } finally {
+            serverThread.join(3000)
+            ctrlServer.close()
+            dataServer.close()
+        }
+    }
+
+    @Test
+    fun `link resolver detects HLS, DASH, FTP, YouTube and Bilibili source types`() {
+        val resolver = LinkResolver(OkHttpClient())
+        assertEquals(SourceType.HLS, resolver.detectSourceType("https://cdn.example.com/stream/master.m3u8?token=abc"))
+        assertEquals(SourceType.DASH, resolver.detectSourceType("https://cdn.example.com/dash/video.mpd"))
+        assertEquals(SourceType.FTP, resolver.detectSourceType("ftp://mirror.example.com/file.iso"))
+        assertEquals(SourceType.YTDLP, resolver.detectSourceType("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals(SourceType.YTDLP, resolver.detectSourceType("https://www.bilibili.com/video/BV1xx411c7mD"))
     }
 }

@@ -58,7 +58,8 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            useLegacyPackaging = false
+            useLegacyPackaging = true
+            keepDebugSymbols += "**/*.zip.so"
         }
     }
 }
@@ -88,6 +89,8 @@ dependencies {
 
     // Built-in FFmpeg + FFprobe (SDK 35 & 16KB page-size compatible)
     implementation(libs.ffmpeg.kit.full)
+    // yt-dlp extraction for YouTube & Bilibili
+    implementation(libs.youtubedl.android.library)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

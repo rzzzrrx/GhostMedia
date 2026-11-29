@@ -30,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.ui.AddDialogState
 import com.ghostmedia.downloader.util.MediaStoreHelper
 
@@ -47,6 +48,9 @@ fun AddDownloadDialog(
     onFormatChange: (AudioFormat) -> Unit,
     onBitrateChange: (Int) -> Unit,
     onDeleteOriginalChange: (Boolean) -> Unit,
+    onQualityChange: (StreamQualityOption) -> Unit = {},
+    onSubtitlesChange: (Boolean) -> Unit = {},
+    onPlaylistChange: (Boolean) -> Unit = {},
     onStartNow: () -> Unit,
     onQueuePaused: () -> Unit
 ) {
@@ -65,7 +69,7 @@ fun AddDownloadDialog(
                 OutlinedTextField(
                     value = state.url,
                     onValueChange = onUrlChange,
-                    label = { Text("Mega.nz, GoFile.io, or Direct URL") },
+                    label = { Text("URL (Direct, Mega, GoFile, HLS/DASH, FTP, YT/Bilibili)") },
                     singleLine = false,
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth()
@@ -135,6 +139,46 @@ fun AddDownloadDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                val qualities = state.resolvedItems.firstOrNull()?.availableQualities.orEmpty()
+                if (qualities.isNotEmpty()) {
+                    Text("Stream Quality", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        qualities.forEach { q ->
+                            FilterChip(
+                                selected = state.selectedQuality?.id == q.id,
+                                onClick = { onQualityChange(q) },
+                                label = { Text(q.label) }
+                            )
+                        }
+                    }
+                }
+
+                val isVideoSite = state.url.contains("youtube.com", ignoreCase = true) ||
+                    state.url.contains("youtu.be", ignoreCase = true) ||
+                    state.url.contains("bilibili.com", ignoreCase = true) ||
+                    state.url.contains("b23.tv", ignoreCase = true)
+                if (isVideoSite) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Download subtitles (optional)", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = state.downloadSubtitles, onCheckedChange = onSubtitlesChange)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Download full playlist (optional)", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = state.downloadPlaylist, onCheckedChange = onPlaylistChange)
+                    }
                 }
 
                 Column {

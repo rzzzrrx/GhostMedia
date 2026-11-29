@@ -2,11 +2,16 @@ package com.ghostmedia.downloader.engine.resolver
 
 import com.ghostmedia.downloader.data.model.DownloadCategory
 import com.ghostmedia.downloader.data.model.SourceType
+import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.data.settings.AppSettings
 import com.ghostmedia.downloader.engine.FailureCategory
 import com.ghostmedia.downloader.engine.LinkResolutionException
 import com.ghostmedia.downloader.engine.download.ChunkHttpException
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
+import com.ghostmedia.downloader.engine.protocol.DashParser
+import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
+import com.ghostmedia.downloader.engine.protocol.HlsParser
+import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -37,11 +42,15 @@ data class ResolvedMedia(
     val headers: Map<String, String>,
     val sourceType: SourceType,
     val megaKeyHex: String? = null,
-    val megaNonceHex: String? = null
+    val megaNonceHex: String? = null,
+    val availableQualities: List<StreamQualityOption> = emptyList(),
+    val isLiveStream: Boolean = false
 )
 
 class LinkResolver(
-    private val httpClient: OkHttpClient
+    private val httpClient: OkHttpClient,
+    private val ytDlpEngine: YtDlpEngine? = null,
+    private val ftpEngine: FtpDownloadEngine = FtpDownloadEngine()
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -49,21 +58,38 @@ class LinkResolver(
         url: String,
         password: String? = null,
         customHeaders: Map<String, String> = emptyMap(),
-        userAgent: String = AppSettings.DEFAULT_USER_AGENT
+        userAgent: String = AppSettings.DEFAULT_USER_AGENT,
+        includePlaylist: Boolean = false
     ): List<ResolvedMedia> = withContext(Dispatchers.IO) {
         val trimmed = url.trim()
-        when {
-            isMegaUrl(trimmed) -> listOf(resolveMega(trimmed, userAgent))
-            isGoFileUrl(trimmed) -> resolveGoFile(trimmed, password, userAgent)
-            else -> listOf(resolveDirect(trimmed, customHeaders, userAgent))
+        when (detectSourceType(trimmed)) {
+            SourceType.MEGA -> listOf(resolveMega(trimmed, userAgent))
+            SourceType.GOFILE -> resolveGoFile(trimmed, password, userAgent)
+            SourceType.FTP -> listOf(resolveFtp(trimmed))
+            SourceType.HLS -> listOf(resolveHls(trimmed, customHeaders, userAgent))
+            SourceType.DASH -> listOf(resolveDash(trimmed, customHeaders, userAgent))
+            SourceType.YTDLP -> {
+                val engine = ytDlpEngine ?: throw LinkResolutionException(
+                    FailureCategory.RESOLVER_FAILED,
+                    "yt-dlp",
+                    "yt-dlp extractor is not configured"
+                )
+                engine.inspect(trimmed, includePlaylist = includePlaylist)
+            }
+            SourceType.DIRECT -> listOf(resolveDirect(trimmed, customHeaders, userAgent))
         }
     }
 
     fun detectSourceType(url: String): SourceType {
         val trimmed = url.trim()
+        val pathOnly = trimmed.substringBefore('?').substringBefore('#').lowercase()
         return when {
+            trimmed.startsWith("ftp://", ignoreCase = true) -> SourceType.FTP
             isMegaUrl(trimmed) -> SourceType.MEGA
             isGoFileUrl(trimmed) -> SourceType.GOFILE
+            isYtDlpUrl(trimmed) -> SourceType.YTDLP
+            pathOnly.endsWith(".m3u8") -> SourceType.HLS
+            pathOnly.endsWith(".mpd") -> SourceType.DASH
             else -> SourceType.DIRECT
         }
     }
@@ -73,6 +99,109 @@ class LinkResolver(
 
     private fun isGoFileUrl(url: String): Boolean =
         url.contains("gofile.io/", ignoreCase = true)
+
+    private fun isYtDlpUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("youtube.com/") ||
+            lower.contains("youtu.be/") ||
+            lower.contains("bilibili.com/") ||
+            lower.contains("b23.tv/")
+    }
+
+    private suspend fun resolveFtp(url: String): ResolvedMedia {
+        val target = FtpDownloadEngine.parseFtpUrl(url)
+        val size = runCatching { ftpEngine.probeSize(url) }.getOrDefault(-1L)
+        return ResolvedMedia(
+            originalUrl = url,
+            directUrl = url,
+            fileName = sanitizeFileName(target.fileName),
+            totalBytes = size,
+            supportsRange = true,
+            mimeType = guessMimeFromFileName(target.fileName),
+            headers = emptyMap(),
+            sourceType = SourceType.FTP
+        )
+    }
+
+    private fun resolveHls(
+        url: String,
+        customHeaders: Map<String, String>,
+        userAgent: String
+    ): ResolvedMedia {
+        val headers = buildMap {
+            put("User-Agent", userAgent)
+            putAll(customHeaders)
+        }
+        val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
+        val text = httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw ChunkHttpException(resp.code, SegmentedDownloadEngine.parseRetryAfterMs(resp.header("Retry-After")), "HTTP ${resp.code} fetching HLS playlist")
+            }
+            resp.body?.string() ?: throw IOException("Empty HLS playlist")
+        }
+        val qualities = if (HlsParser.isMasterPlaylist(text)) {
+            HlsParser.parseMasterPlaylist(url, text)
+        } else {
+            emptyList()
+        }
+        val firstMediaUrl = qualities.firstOrNull()?.url ?: url
+        val mediaText = if (firstMediaUrl == url) {
+            text
+        } else {
+            val mReq = Request.Builder().url(firstMediaUrl).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
+            httpClient.newCall(mReq).execute().use { it.body?.string().orEmpty() }
+        }
+        val isLive = mediaText.isNotBlank() && HlsParser.parseMediaPlaylist(firstMediaUrl, mediaText).isLive
+        val baseName = extractFileName(null, url, "video/mp4")
+            .substringBeforeLast('.')
+            .ifBlank { "hls_stream_${System.currentTimeMillis()}" }
+        val ext = if (isLive) "ts" else "mp4"
+        return ResolvedMedia(
+            originalUrl = url,
+            directUrl = firstMediaUrl,
+            fileName = sanitizeFileName("$baseName.$ext"),
+            totalBytes = -1L,
+            supportsRange = false,
+            mimeType = if (isLive) "video/mp2t" else "video/mp4",
+            headers = headers,
+            sourceType = SourceType.HLS,
+            availableQualities = qualities,
+            isLiveStream = isLive
+        )
+    }
+
+    private fun resolveDash(
+        url: String,
+        customHeaders: Map<String, String>,
+        userAgent: String
+    ): ResolvedMedia {
+        val headers = buildMap {
+            put("User-Agent", userAgent)
+            putAll(customHeaders)
+        }
+        val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
+        val xmlText = httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw ChunkHttpException(resp.code, SegmentedDownloadEngine.parseRetryAfterMs(resp.header("Retry-After")), "HTTP ${resp.code} fetching DASH MPD")
+            }
+            resp.body?.string() ?: throw IOException("Empty DASH MPD")
+        }
+        val qualities = DashParser.parseMpdQualities(url, xmlText)
+        val baseName = extractFileName(null, url, "video/mp4")
+            .substringBeforeLast('.')
+            .ifBlank { "dash_stream_${System.currentTimeMillis()}" }
+        return ResolvedMedia(
+            originalUrl = url,
+            directUrl = url,
+            fileName = sanitizeFileName("$baseName.mp4"),
+            totalBytes = -1L,
+            supportsRange = true,
+            mimeType = "video/mp4",
+            headers = headers,
+            sourceType = SourceType.DASH,
+            availableQualities = qualities
+        )
+    }
 
     /**
      * Resolves public Mega.nz file links:

@@ -8,6 +8,8 @@ import com.ghostmedia.downloader.GhostMediaApp
 import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.MediaProbeInfo
+import com.ghostmedia.downloader.data.model.ProtocolDownloadConfig
+import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.data.settings.AppSettings
 import com.ghostmedia.downloader.engine.EnqueueOptions
 import com.ghostmedia.downloader.engine.StandaloneConversionState
@@ -44,7 +46,10 @@ data class AddDialogState(
     val autoConvert: Boolean = true,
     val audioFormat: AudioFormat = AudioFormat.COPY,
     val bitrateKbps: Int = 192,
-    val deleteVideoAfterConvert: Boolean = false
+    val deleteVideoAfterConvert: Boolean = false,
+    val selectedQuality: StreamQualityOption? = null,
+    val downloadSubtitles: Boolean = false,
+    val downloadPlaylist: Boolean = false
 )
 
 data class ConverterScreenState(
@@ -136,21 +141,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _addDialog.value = _addDialog.value.copy(deleteVideoAfterConvert = enabled)
     }
 
+    fun updateDialogQuality(option: StreamQualityOption) {
+        _addDialog.value = _addDialog.value.copy(selectedQuality = option)
+    }
+
+    fun updateDialogSubtitles(enabled: Boolean) {
+        _addDialog.value = _addDialog.value.copy(downloadSubtitles = enabled)
+    }
+
+    fun updateDialogPlaylist(enabled: Boolean) {
+        _addDialog.value = _addDialog.value.copy(downloadPlaylist = enabled)
+    }
+
     fun probeCurrentUrl() {
         val state = _addDialog.value
         if (state.url.isBlank()) return
         viewModelScope.launch {
-            _addDialog.value = state.copy(isProbing = true, probeError = null, resolvedItems = emptyList())
+            _addDialog.value = state.copy(isProbing = true, probeError = null, resolvedItems = emptyList(), selectedQuality = null)
             val result = orchestrator.inspectLink(
                 url = state.url.trim(),
-                password = state.password.takeIf { it.isNotBlank() }
+                password = state.password.takeIf { it.isNotBlank() },
+                includePlaylist = state.downloadPlaylist
             )
             result.onSuccess { items ->
                 val first = items.firstOrNull()
                 _addDialog.value = _addDialog.value.copy(
                     isProbing = false,
                     resolvedItems = items,
-                    editableFileName = first?.fileName ?: _addDialog.value.editableFileName
+                    editableFileName = first?.fileName ?: _addDialog.value.editableFileName,
+                    selectedQuality = first?.availableQualities?.firstOrNull()
                 )
             }.onFailure { err ->
                 _addDialog.value = _addDialog.value.copy(
@@ -164,6 +183,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun submitDownload(startPaused: Boolean) {
         val state = _addDialog.value
         if (state.url.isBlank()) return
+        val chosenQuality = state.selectedQuality
         orchestrator.enqueueFromOptions(
             EnqueueOptions(
                 url = state.url.trim(),
@@ -175,7 +195,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 autoConvertToAudio = state.autoConvert,
                 audioFormat = state.audioFormat,
                 audioBitrateKbps = state.bitrateKbps,
-                deleteVideoAfterConvert = state.deleteVideoAfterConvert
+                deleteVideoAfterConvert = state.deleteVideoAfterConvert,
+                selectedQualityUrl = chosenQuality?.url,
+                protocolConfig = ProtocolDownloadConfig(
+                    selectedQualityId = chosenQuality?.id,
+                    selectedQualityLabel = chosenQuality?.label,
+                    selectedAudioUrl = chosenQuality?.audioUrl,
+                    downloadSubtitles = state.downloadSubtitles,
+                    downloadPlaylist = state.downloadPlaylist
+                )
             )
         )
         closeAddDialog()

@@ -6,8 +6,37 @@ import kotlinx.serialization.Serializable
 enum class SourceType {
     DIRECT,
     GOFILE,
-    MEGA
+    MEGA,
+    HLS,
+    DASH,
+    FTP,
+    YTDLP
 }
+
+@Serializable
+data class StreamQualityOption(
+    val id: String,
+    val label: String,
+    val url: String,
+    val audioUrl: String? = null,
+    val bandwidthBps: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val extension: String = "mp4"
+)
+
+@Serializable
+data class ProtocolDownloadConfig(
+    val selectedQualityId: String? = null,
+    val selectedQualityLabel: String? = null,
+    val selectedAudioUrl: String? = null,
+    val downloadSubtitles: Boolean = false,
+    val downloadPlaylist: Boolean = false,
+    val isLiveStream: Boolean = false,
+    val liveDurationLimitSec: Long = 0L,
+    val expectedHash: String? = null,
+    val expectedHashAlgorithm: String? = null
+)
 
 enum class DownloadCategory(val folderName: String) {
     VIDEOS("Videos"),

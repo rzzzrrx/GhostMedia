@@ -181,6 +181,9 @@ class MainActivity : ComponentActivity() {
                         onFormatChange = viewModel::updateDialogAudioFormat,
                         onBitrateChange = viewModel::updateDialogBitrate,
                         onDeleteOriginalChange = viewModel::updateDialogDeleteOriginal,
+                        onQualityChange = viewModel::updateDialogQuality,
+                        onSubtitlesChange = viewModel::updateDialogSubtitles,
+                        onPlaylistChange = viewModel::updateDialogPlaylist,
                         onStartNow = { viewModel.submitDownload(startPaused = false) },
                         onQueuePaused = { viewModel.submitDownload(startPaused = true) }
                     )

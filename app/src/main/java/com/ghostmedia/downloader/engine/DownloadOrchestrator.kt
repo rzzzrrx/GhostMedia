@@ -10,11 +10,16 @@ import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.data.model.DownloadStatus
 import com.ghostmedia.downloader.data.model.MediaProbeInfo
+import com.ghostmedia.downloader.data.model.ProtocolDownloadConfig
 import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.settings.SettingsRepository
 import com.ghostmedia.downloader.engine.download.ChunkHttpException
+import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
+import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
+import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
+import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
 import com.ghostmedia.downloader.service.TransferForegroundService
@@ -49,7 +54,9 @@ data class EnqueueOptions(
     val autoConvertToAudio: Boolean = true,
     val audioFormat: AudioFormat = AudioFormat.COPY,
     val audioBitrateKbps: Int = 192,
-    val deleteVideoAfterConvert: Boolean = false
+    val deleteVideoAfterConvert: Boolean = false,
+    val selectedQualityUrl: String? = null,
+    val protocolConfig: ProtocolDownloadConfig = ProtocolDownloadConfig()
 )
 
 data class StandaloneConversionState(
@@ -67,7 +74,10 @@ class DownloadOrchestrator(
     private val settingsRepository: SettingsRepository,
     private val linkResolver: LinkResolver,
     private val downloadEngine: SegmentedDownloadEngine,
-    private val ffmpegConverter: FfmpegAudioConverter
+    private val ffmpegConverter: FfmpegAudioConverter,
+    private val hlsDashDownloader: HlsDashDownloader? = null,
+    private val ftpEngine: FtpDownloadEngine = FtpDownloadEngine(),
+    private val ytDlpEngine: YtDlpEngine? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
@@ -79,10 +89,19 @@ class DownloadOrchestrator(
 
     val downloads: Flow<List<DownloadTaskEntity>> = dao.observeAll()
 
-    suspend fun inspectLink(url: String, password: String? = null): Result<List<ResolvedMedia>> {
+    suspend fun inspectLink(
+        url: String,
+        password: String? = null,
+        includePlaylist: Boolean = false
+    ): Result<List<ResolvedMedia>> {
         return runCatching {
             val settings = settingsRepository.settings.first()
-            linkResolver.resolve(url, password = password, userAgent = settings.userAgent)
+            linkResolver.resolve(
+                url = url,
+                password = password,
+                userAgent = settings.userAgent,
+                includePlaylist = includePlaylist
+            )
         }
     }
 
@@ -111,7 +130,8 @@ class DownloadOrchestrator(
                     url = options.url.trim(),
                     password = options.password,
                     customHeaders = options.customHeaders,
-                    userAgent = settings.userAgent
+                    userAgent = settings.userAgent,
+                    includePlaylist = options.protocolConfig.downloadPlaylist
                 )
 
                 // First resolved file reuses placeholder ID; additional GoFile folder items spawn queued tasks
@@ -130,10 +150,16 @@ class DownloadOrchestrator(
                     val shouldAutoConvert = options.autoConvertToAudio &&
                         LinkResolver.isLikelyVideoFile(outputFile.name, media.mimeType)
 
+                    val resolvedDirect = if (idx == 0 && !options.selectedQualityUrl.isNullOrBlank()) {
+                        options.selectedQualityUrl
+                    } else {
+                        media.directUrl
+                    }
+
                     val entity = DownloadTaskEntity(
                         id = id,
                         originalUrl = media.originalUrl,
-                        resolvedUrl = media.directUrl,
+                        resolvedUrl = resolvedDirect,
                         headersJson = json.encodeToString(media.headers),
                         fileName = outputFile.name,
                         mimeType = media.mimeType,
@@ -148,7 +174,10 @@ class DownloadOrchestrator(
                         autoConvertToAudio = shouldAutoConvert,
                         audioFormat = options.audioFormat,
                         audioBitrateKbps = options.audioBitrateKbps,
-                        deleteVideoAfterConvert = options.deleteVideoAfterConvert
+                        deleteVideoAfterConvert = options.deleteVideoAfterConvert,
+                        protocolMetadataJson = json.encodeToString(
+                            options.protocolConfig.copy(isLiveStream = media.isLiveStream)
+                        )
                     )
                     dao.upsert(entity)
                 }
@@ -485,19 +514,11 @@ class DownloadOrchestrator(
             }.getOrDefault(emptyList())
 
             val targetFile = File(currentTask.outputFilePath)
+            val protocolConfig = runCatching {
+                json.decodeFromString<ProtocolDownloadConfig>(currentTask.protocolMetadataJson)
+            }.getOrDefault(ProtocolDownloadConfig())
 
-            downloadEngine.download(
-                directUrl = currentTask.resolvedUrl!!,
-                headers = headers,
-                outputFile = targetFile,
-                totalBytes = currentTask.totalBytes,
-                supportsRange = currentTask.supportsRange,
-                threadCount = currentTask.threadCount,
-                existingChunks = existingChunks,
-                megaKeyHex = currentTask.megaKeyHex,
-                megaNonceHex = currentTask.megaNonceHex,
-                speedLimitKbPerSec = settings.speedLimitKbPerSec
-            ) { snapshot ->
+            val onProgressSnapshot: suspend (DownloadProgressSnapshot) -> Unit = { snapshot ->
                 val now = System.currentTimeMillis()
                 val isFinal = (snapshot.totalBytes > 0L && snapshot.downloadedBytes >= snapshot.totalBytes) ||
                     snapshot.speedBytesPerSec == 0L
@@ -508,6 +529,68 @@ class DownloadOrchestrator(
                         downloadedBytes = snapshot.downloadedBytes,
                         speedBytesPerSec = snapshot.speedBytesPerSec,
                         chunksJson = json.encodeToString(snapshot.chunks)
+                    )
+                }
+            }
+
+            when (currentTask.sourceType) {
+                SourceType.HLS -> {
+                    val hls = hlsDashDownloader ?: throw IllegalStateException("HLS downloader not initialized")
+                    hls.downloadHls(
+                        playlistUrl = currentTask.resolvedUrl ?: currentTask.originalUrl,
+                        headers = headers,
+                        outputFile = targetFile,
+                        threadCount = currentTask.threadCount,
+                        onProgress = onProgressSnapshot
+                    )
+                }
+                SourceType.DASH -> {
+                    val dash = hlsDashDownloader ?: throw IllegalStateException("DASH downloader not initialized")
+                    dash.downloadDash(
+                        mpdUrl = currentTask.originalUrl,
+                        headers = headers,
+                        outputFile = targetFile,
+                        threadCount = currentTask.threadCount,
+                        selectedVideoId = protocolConfig.selectedQualityId,
+                        selectedAudioId = protocolConfig.selectedAudioUrl,
+                        speedLimitKbPerSec = settings.speedLimitKbPerSec,
+                        onProgress = onProgressSnapshot
+                    )
+                }
+                SourceType.FTP -> {
+                    ftpEngine.download(
+                        url = currentTask.resolvedUrl ?: currentTask.originalUrl,
+                        outputFile = targetFile,
+                        resumeOffset = currentTask.downloadedBytes,
+                        onProgress = onProgressSnapshot
+                    )
+                }
+                SourceType.YTDLP -> {
+                    val yt = ytDlpEngine ?: throw IllegalStateException("yt-dlp engine not initialized")
+                    yt.download(
+                        originalUrl = currentTask.originalUrl,
+                        outputFile = targetFile,
+                        threadCount = currentTask.threadCount,
+                        selectedFormatId = protocolConfig.selectedQualityId,
+                        downloadSubtitles = protocolConfig.downloadSubtitles,
+                        downloadPlaylist = protocolConfig.downloadPlaylist,
+                        speedLimitKbPerSec = settings.speedLimitKbPerSec,
+                        onProgress = onProgressSnapshot
+                    )
+                }
+                SourceType.DIRECT, SourceType.GOFILE, SourceType.MEGA -> {
+                    downloadEngine.download(
+                        directUrl = currentTask.resolvedUrl!!,
+                        headers = headers,
+                        outputFile = targetFile,
+                        totalBytes = currentTask.totalBytes,
+                        supportsRange = currentTask.supportsRange,
+                        threadCount = currentTask.threadCount,
+                        existingChunks = existingChunks,
+                        megaKeyHex = currentTask.megaKeyHex,
+                        megaNonceHex = currentTask.megaNonceHex,
+                        speedLimitKbPerSec = settings.speedLimitKbPerSec,
+                        onProgress = onProgressSnapshot
                     )
                 }
             }

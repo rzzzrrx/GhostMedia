@@ -67,6 +67,7 @@ import java.io.ByteArrayInputStream
 
 private val SNIFF_EXTENSIONS = setOf(
     "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v",
+    "m3u8", "mpd",
     "mp3", "m4a", "opus", "flac", "wav", "zip", "rar", "7z"
 )
 
