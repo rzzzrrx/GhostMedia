@@ -10,7 +10,6 @@ import okhttp3.Authenticator
 import okhttp3.Credentials
 import okhttp3.Dns
 import okhttp3.OkHttpClient
-import java.io.BufferedInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -807,7 +806,7 @@ object ProxySupport {
         out.write(req.toByteArray(Charsets.US_ASCII))
         out.flush()
 
-        val inp = BufferedInputStream(socket.getInputStream())
+        val inp = socket.getInputStream()
         val statusLine = readAsciiLine(inp) ?: throw IOException("Proxy closed connection during CONNECT")
         val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
             ?: throw IOException("Malformed HTTP proxy CONNECT response: $statusLine")

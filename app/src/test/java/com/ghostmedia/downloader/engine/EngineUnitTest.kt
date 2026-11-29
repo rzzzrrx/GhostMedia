@@ -512,7 +512,7 @@ class EngineUnitTest {
         try {
             val tmpDir = Files.createTempDirectory("ghost_resume_test").toFile()
             val outFile = File(tmpDir, "resume.mp4")
-            val engine = SegmentedDownloadEngine(OkHttpClient())
+            val engine = SegmentedDownloadEngine(OkHttpClient(), backoffDelayFn = {})
             var savedChunks: List<ChunkSegment> = emptyList()
 
             val failed = runCatching {
