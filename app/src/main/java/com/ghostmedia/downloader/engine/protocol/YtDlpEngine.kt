@@ -15,6 +15,7 @@ import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -241,17 +242,19 @@ class YtDlpEngine(
             }
             addOption("-o", outTemplate)
         }
-        YoutubeDL.getInstance().execute(dlReq) { progress, _, _ ->
+        YoutubeDL.getInstance().execute(dlReq, null) { progress, _, _ ->
             val pct = progress.coerceIn(0f, 100f).toLong()
             // Emit synthetic percentage snapshot during yt-dlp native fallback
-            onProgress(
-                DownloadProgressSnapshot(
-                    downloadedBytes = pct,
-                    totalBytes = 100L,
-                    speedBytesPerSec = 0L,
-                    chunks = listOf(ChunkSegment(0, 0L, 99L, pct, active = pct < 100L))
+            runBlocking {
+                onProgress(
+                    DownloadProgressSnapshot(
+                        downloadedBytes = pct,
+                        totalBytes = 100L,
+                        speedBytesPerSec = 0L,
+                        chunks = listOf(ChunkSegment(0, 0L, 99L, pct, active = pct < 100L))
+                    )
                 )
-            )
+            }
         }
     }
 
