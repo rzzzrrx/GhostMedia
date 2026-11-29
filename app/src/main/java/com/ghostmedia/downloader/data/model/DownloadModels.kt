@@ -63,7 +63,8 @@ data class AudioConversionRequest(
     val outputBaseName: String,
     val format: AudioFormat,
     val bitrateKbps: Int = 192,
-    val deleteOriginalVideo: Boolean = false
+    val deleteOriginalVideo: Boolean = false,
+    val knownProbeInfo: MediaProbeInfo? = null
 )
 
 data class MediaProbeInfo(

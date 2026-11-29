@@ -44,7 +44,8 @@ class FfmpegAudioConverter {
             return@withContext Result.failure(IOException("Input file not found or empty: ${request.inputPath}"))
         }
 
-        val probe = probeMedia(request.inputPath)
+        // Reuse already-probed metadata when available instead of probing the file twice
+        val probe = request.knownProbeInfo ?: probeMedia(request.inputPath)
         if (probe != null && probe.audioCodec == null) {
             return@withContext Result.failure(IOException("Input media contains no audio stream"))
         }
@@ -53,7 +54,7 @@ class FfmpegAudioConverter {
         val outputDir = File(request.outputDir).apply { mkdirs() }
         val outputFile = uniqueOutputFile(outputDir, request.outputBaseName, resolvedExtension)
 
-        val args = buildFfmpegArgs(request, outputFile.absolutePath)
+        val args = buildFfmpegArgs(request, outputFile.absolutePath, probe?.audioCodec)
         val durationMs = probe?.durationMs ?: 0L
 
         onProgress(0.01f, "Starting FFmpeg (${request.format.label})...")
@@ -122,36 +123,55 @@ class FfmpegAudioConverter {
             }
         }
 
+        fun canStreamCopy(format: AudioFormat, sourceAudioCodec: String?): Boolean {
+            if (format == AudioFormat.COPY) return true
+            val codec = sourceAudioCodec?.lowercase()?.trim() ?: return false
+            return when (format) {
+                AudioFormat.M4A -> codec == "aac"
+                AudioFormat.MP3 -> codec == "mp3" || codec == "mp3float"
+                AudioFormat.OPUS -> codec == "opus"
+                AudioFormat.FLAC -> codec == "flac"
+                AudioFormat.WAV -> codec == "pcm_s16le"
+                AudioFormat.COPY -> true
+            }
+        }
+
         fun buildFfmpegArgs(
             request: AudioConversionRequest,
-            outputPath: String
+            outputPath: String,
+            sourceAudioCodec: String? = null
         ): List<String> {
             val args = mutableListOf(
                 "-y",
+                "-threads", "0",
                 "-i", request.inputPath,
                 "-vn",
                 "-sn",
                 "-dn"
             )
 
-            when (request.format) {
-                AudioFormat.MP3 -> {
-                    args += listOf("-c:a", "libmp3lame", "-b:a", "${request.bitrateKbps}k", "-id3v2_version", "3")
-                }
-                AudioFormat.M4A -> {
-                    args += listOf("-c:a", "aac", "-b:a", "${request.bitrateKbps}k", "-movflags", "+faststart")
-                }
-                AudioFormat.OPUS -> {
-                    args += listOf("-c:a", "libopus", "-b:a", "${request.bitrateKbps}k", "-vbr", "on")
-                }
-                AudioFormat.FLAC -> {
-                    args += listOf("-c:a", "flac", "-compression_level", "5")
-                }
-                AudioFormat.WAV -> {
-                    args += listOf("-c:a", "pcm_s16le")
-                }
-                AudioFormat.COPY -> {
-                    args += listOf("-c:a", "copy")
+            if (canStreamCopy(request.format, sourceAudioCodec)) {
+                args += listOf("-c:a", "copy")
+            } else {
+                when (request.format) {
+                    AudioFormat.MP3 -> {
+                        args += listOf("-c:a", "libmp3lame", "-b:a", "${request.bitrateKbps}k", "-id3v2_version", "3")
+                    }
+                    AudioFormat.M4A -> {
+                        args += listOf("-c:a", "aac", "-b:a", "${request.bitrateKbps}k")
+                    }
+                    AudioFormat.OPUS -> {
+                        args += listOf("-c:a", "libopus", "-b:a", "${request.bitrateKbps}k", "-vbr", "on")
+                    }
+                    AudioFormat.FLAC -> {
+                        args += listOf("-c:a", "flac", "-compression_level", "1")
+                    }
+                    AudioFormat.WAV -> {
+                        args += listOf("-c:a", "pcm_s16le")
+                    }
+                    AudioFormat.COPY -> {
+                        args += listOf("-c:a", "copy")
+                    }
                 }
             }
 

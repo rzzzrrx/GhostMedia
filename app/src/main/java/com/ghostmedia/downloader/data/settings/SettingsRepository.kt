@@ -16,7 +16,7 @@ data class AppSettings(
     val defaultThreads: Int = 8,
     val maxConcurrentDownloads: Int = 3,
     val defaultAutoConvert: Boolean = true,
-    val defaultAudioFormat: AudioFormat = AudioFormat.MP3,
+    val defaultAudioFormat: AudioFormat = AudioFormat.COPY,
     val defaultAudioBitrateKbps: Int = 192,
     val deleteVideoAfterConvert: Boolean = false,
     val speedLimitKbPerSec: Int = 0, // 0 = unlimited
@@ -42,8 +42,8 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
-        val formatName = prefs[Keys.AUDIO_FORMAT] ?: AudioFormat.MP3.name
-        val format = runCatching { AudioFormat.valueOf(formatName) }.getOrDefault(AudioFormat.MP3)
+        val formatName = prefs[Keys.AUDIO_FORMAT] ?: AudioFormat.COPY.name
+        val format = runCatching { AudioFormat.valueOf(formatName) }.getOrDefault(AudioFormat.COPY)
         AppSettings(
             defaultThreads = (prefs[Keys.DEFAULT_THREADS] ?: 8).coerceIn(1, 16),
             maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 6),

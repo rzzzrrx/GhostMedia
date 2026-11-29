@@ -44,7 +44,7 @@ data class EnqueueOptions(
     val threadCount: Int = 8,
     val startPaused: Boolean = false,
     val autoConvertToAudio: Boolean = true,
-    val audioFormat: AudioFormat = AudioFormat.MP3,
+    val audioFormat: AudioFormat = AudioFormat.COPY,
     val audioBitrateKbps: Int = 192,
     val deleteVideoAfterConvert: Boolean = false
 )
@@ -240,7 +240,8 @@ class DownloadOrchestrator(
         inputPath: String,
         format: AudioFormat,
         bitrateKbps: Int,
-        deleteOriginal: Boolean
+        deleteOriginal: Boolean,
+        knownProbeInfo: MediaProbeInfo? = null
     ) {
         scope.launch {
             val inputFile = File(inputPath)
@@ -261,7 +262,8 @@ class DownloadOrchestrator(
                     outputBaseName = baseName,
                     format = format,
                     bitrateKbps = bitrateKbps,
-                    deleteOriginalVideo = deleteOriginal
+                    deleteOriginalVideo = deleteOriginal,
+                    knownProbeInfo = knownProbeInfo
                 )
             ) { pct, msg ->
                 _standaloneConversion.value = _standaloneConversion.value.copy(
@@ -271,10 +273,11 @@ class DownloadOrchestrator(
             }
 
             result.onSuccess { outFile ->
+                val resolvedMime = LinkResolver.guessMimeFromFileName(outFile.name) ?: format.mimeType
                 MediaStoreHelper.publishToMediaStore(
                     context = context,
                     sourceFile = outFile,
-                    mimeType = format.mimeType,
+                    mimeType = resolvedMime,
                     isAudio = true
                 )
                 _standaloneConversion.value = StandaloneConversionState(
@@ -450,10 +453,11 @@ class DownloadOrchestrator(
         }
 
         result.onSuccess { audioFile ->
+            val resolvedMime = LinkResolver.guessMimeFromFileName(audioFile.name) ?: task.audioFormat.mimeType
             MediaStoreHelper.publishToMediaStore(
                 context = context,
                 sourceFile = audioFile,
-                mimeType = task.audioFormat.mimeType,
+                mimeType = resolvedMime,
                 isAudio = true
             )
             val latest = dao.getById(task.id) ?: task

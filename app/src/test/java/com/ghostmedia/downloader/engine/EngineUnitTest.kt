@@ -2,6 +2,7 @@ package com.ghostmedia.downloader.engine
 
 import com.ghostmedia.downloader.data.model.AudioConversionRequest
 import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.engine.browser.AdBlocker
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
@@ -16,6 +17,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -201,8 +203,8 @@ class EngineUnitTest {
     }
 
     @Test
-    fun `ffmpeg arg builder builds expected MP3 and COPY commands`() {
-        val mp3Args = FfmpegAudioConverter.buildFfmpegArgs(
+    fun `ffmpeg arg builder stream-copies matching codecs and applies fast encoding flags`() {
+        val mp3ReencodeArgs = FfmpegAudioConverter.buildFfmpegArgs(
             AudioConversionRequest(
                 inputPath = "/tmp/video.mp4",
                 outputDir = "/tmp/out",
@@ -210,13 +212,86 @@ class EngineUnitTest {
                 format = AudioFormat.MP3,
                 bitrateKbps = 320
             ),
-            outputPath = "/tmp/out/video.mp3"
+            outputPath = "/tmp/out/video.mp3",
+            sourceAudioCodec = "aac"
         )
-        assertTrue(mp3Args.contains("-vn"))
-        assertTrue(mp3Args.contains("libmp3lame"))
-        assertTrue(mp3Args.contains("320k"))
+        assertTrue(mp3ReencodeArgs.contains("-threads"))
+        assertTrue(mp3ReencodeArgs.contains("0"))
+        assertTrue(mp3ReencodeArgs.contains("-vn"))
+        assertTrue(mp3ReencodeArgs.contains("libmp3lame"))
+        assertTrue(mp3ReencodeArgs.contains("320k"))
+
+        // AAC source -> M4A target should stream-copy
+        val aacToM4aArgs = FfmpegAudioConverter.buildFfmpegArgs(
+            AudioConversionRequest(
+                inputPath = "/tmp/video.mp4",
+                outputDir = "/tmp/out",
+                outputBaseName = "video",
+                format = AudioFormat.M4A
+            ),
+            outputPath = "/tmp/out/video.m4a",
+            sourceAudioCodec = "aac"
+        )
+        assertTrue(aacToM4aArgs.contains("copy"))
+        assertFalse(aacToM4aArgs.contains("aac"))
+
+        // MP3 source -> MP3 target should stream-copy
+        val mp3ToMp3Args = FfmpegAudioConverter.buildFfmpegArgs(
+            AudioConversionRequest(
+                inputPath = "/tmp/audio.mp4",
+                outputDir = "/tmp/out",
+                outputBaseName = "audio",
+                format = AudioFormat.MP3
+            ),
+            outputPath = "/tmp/out/audio.mp3",
+            sourceAudioCodec = "mp3"
+        )
+        assertTrue(mp3ToMp3Args.contains("copy"))
+        assertFalse(mp3ToMp3Args.contains("libmp3lame"))
+
+        // M4A re-encode omits -movflags +faststart
+        val opusToM4aArgs = FfmpegAudioConverter.buildFfmpegArgs(
+            AudioConversionRequest(
+                inputPath = "/tmp/video.webm",
+                outputDir = "/tmp/out",
+                outputBaseName = "video",
+                format = AudioFormat.M4A,
+                bitrateKbps = 192
+            ),
+            outputPath = "/tmp/out/video.m4a",
+            sourceAudioCodec = "opus"
+        )
+        assertTrue(opusToM4aArgs.contains("aac"))
+        assertFalse(opusToM4aArgs.contains("-movflags"))
+        assertFalse(opusToM4aArgs.contains("+faststart"))
+
+        // FLAC uses compression_level 1
+        val flacArgs = FfmpegAudioConverter.buildFfmpegArgs(
+            AudioConversionRequest(
+                inputPath = "/tmp/video.mp4",
+                outputDir = "/tmp/out",
+                outputBaseName = "video",
+                format = AudioFormat.FLAC
+            ),
+            outputPath = "/tmp/out/video.flac",
+            sourceAudioCodec = "aac"
+        )
+        assertTrue(flacArgs.contains("-compression_level"))
+        assertTrue(flacArgs.contains("1"))
+        assertFalse(flacArgs.contains("5"))
 
         val copyExt = FfmpegAudioConverter.resolveOutputExtension(AudioFormat.COPY, "aac")
         assertEquals("m4a", copyExt)
+    }
+
+    @Test
+    fun `adblocker blocks known ad and popunder domains while allowing file hosters`() {
+        assertTrue(AdBlocker.shouldBlock("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", false))
+        assertTrue(AdBlocker.shouldBlock("https://cdn.popads.net/pop.js", false))
+        assertTrue(AdBlocker.shouldBlock("https://sub.adsterra.com/banner", true))
+
+        assertFalse(AdBlocker.shouldBlock("https://mega.nz/file/AbCd#Key", true))
+        assertFalse(AdBlocker.shouldBlock("https://gofile.io/d/K8mN2p", true))
+        assertFalse(AdBlocker.shouldBlock("https://store1.gofile.io/download/clip.mp4", false))
     }
 }

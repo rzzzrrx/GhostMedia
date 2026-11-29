@@ -10,6 +10,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,9 +20,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -30,11 +32,13 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -56,8 +60,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.ghostmedia.downloader.engine.browser.AdBlocker
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.ui.SniffedLink
+import java.io.ByteArrayInputStream
 
 private val SNIFF_EXTENSIONS = setOf(
     "mp4", "mkv", "webm", "mov", "avi", "flv", "ts", "m4v",
@@ -77,6 +83,8 @@ fun BrowserSnifferScreen(
     var loadProgress by remember { mutableIntStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var showSniffSheet by remember { mutableStateOf(false) }
+    var adBlockEnabled by remember { mutableStateOf(true) }
+    var blockedCount by remember { mutableIntStateOf(0) }
 
     fun navigateTo(raw: String) {
         val trimmed = raw.trim()
@@ -118,13 +126,31 @@ fun BrowserSnifferScreen(
                 }
             }
 
-            // Quick source shortcuts
+            // Quick source shortcuts + AdBlock toggle
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                FilterChip(
+                    selected = adBlockEnabled,
+                    onClick = {
+                        adBlockEnabled = !adBlockEnabled
+                        webViewRef?.reload()
+                    },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Shield,
+                            contentDescription = "AdBlock",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = {
+                        Text(if (adBlockEnabled) "AdBlock ($blockedCount)" else "AdBlock OFF")
+                    }
+                )
                 AssistChip(
                     onClick = { navigateTo("https://gofile.io/") },
                     label = { Text("GoFile.io") }
@@ -157,6 +183,8 @@ fun BrowserSnifferScreen(
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.mediaPlaybackRequiresUserGesture = true
+                        settings.javaScriptCanOpenWindowsAutomatically = false
+                        settings.setSupportMultipleWindows(false)
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
@@ -173,29 +201,63 @@ fun BrowserSnifferScreen(
                                 }
                             }
 
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                if (adBlockEnabled) {
+                                    view?.evaluateJavascript(AdBlocker.COSMETIC_ADBLOCK_JS, null)
+                                }
+                            }
+
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val targetUrl = request?.url?.toString() ?: return false
+                                if (adBlockEnabled) {
+                                    if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+                                        blockedCount++
+                                        return true
+                                    }
+                                    if (AdBlocker.shouldBlock(targetUrl, isMainFrame = request.isForMainFrame)) {
+                                        blockedCount++
+                                        return true
+                                    }
+                                }
+                                return false
+                            }
+
                             override fun shouldInterceptRequest(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val reqUrl = request?.url?.toString()
-                                if (!reqUrl.isNullOrBlank() && isSniffableMediaUrl(reqUrl)) {
-                                    val cookie = runCatching {
-                                        CookieManager.getInstance().getCookie(reqUrl)
-                                    }.getOrNull()
-                                    val headers = buildMap {
-                                        if (!cookie.isNullOrBlank()) put("Cookie", cookie)
-                                        request.requestHeaders?.get("Referer")?.let { put("Referer", it) }
-                                        request.requestHeaders?.get("User-Agent")?.let { put("User-Agent", it) }
-                                    }
-                                    val name = LinkResolver.extractFileName(null, reqUrl, null)
-                                    onSniffedLink(
-                                        SniffedLink(
-                                            url = reqUrl,
-                                            fileName = name,
-                                            mimeType = LinkResolver.guessMimeFromFileName(name),
-                                            headers = headers
+                                if (!reqUrl.isNullOrBlank()) {
+                                    if (adBlockEnabled && AdBlocker.shouldBlock(reqUrl, isMainFrame = request.isForMainFrame)) {
+                                        blockedCount++
+                                        return WebResourceResponse(
+                                            "text/plain",
+                                            "utf-8",
+                                            ByteArrayInputStream(ByteArray(0))
                                         )
-                                    )
+                                    }
+                                    if (isSniffableMediaUrl(reqUrl)) {
+                                        val cookie = runCatching {
+                                            CookieManager.getInstance().getCookie(reqUrl)
+                                        }.getOrNull()
+                                        val headers = buildMap {
+                                            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                                            request.requestHeaders?.get("Referer")?.let { put("Referer", it) }
+                                            request.requestHeaders?.get("User-Agent")?.let { put("User-Agent", it) }
+                                        }
+                                        val name = LinkResolver.extractFileName(null, reqUrl, null)
+                                        onSniffedLink(
+                                            SniffedLink(
+                                                url = reqUrl,
+                                                fileName = name,
+                                                mimeType = LinkResolver.guessMimeFromFileName(name),
+                                                headers = headers
+                                            )
+                                        )
+                                    }
                                 }
                                 return super.shouldInterceptRequest(view, request)
                             }

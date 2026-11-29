@@ -247,10 +247,11 @@ fun ConverterScreen(
                         if (outFile.exists()) {
                             OutlinedButton(
                                 onClick = {
+                                    val mime = LinkResolver.guessMimeFromFileName(outFile.name) ?: converterState.format.mimeType
                                     MediaStoreHelper.openFileWithExternalApp(
                                         context,
                                         outFile,
-                                        converterState.format.mimeType
+                                        mime
                                     )
                                 }
                             ) {

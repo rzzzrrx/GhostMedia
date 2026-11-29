@@ -27,7 +27,7 @@ data class DownloadTaskEntity(
     val megaKeyHex: String? = null,
     val megaNonceHex: String? = null,
     val autoConvertToAudio: Boolean = false,
-    val audioFormat: AudioFormat = AudioFormat.MP3,
+    val audioFormat: AudioFormat = AudioFormat.COPY,
     val audioBitrateKbps: Int = 192,
     val deleteVideoAfterConvert: Boolean = false,
     val convertedAudioPath: String? = null,

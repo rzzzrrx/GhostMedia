@@ -422,7 +422,8 @@ private fun DownloadTaskCard(
                         AssistChip(
                             onClick = {
                                 val f = File(task.convertedAudioPath!!)
-                                MediaStoreHelper.openFileWithExternalApp(context, f, task.audioFormat.mimeType)
+                                val mime = LinkResolver.guessMimeFromFileName(f.name) ?: task.audioFormat.mimeType
+                                MediaStoreHelper.openFileWithExternalApp(context, f, mime)
                             },
                             leadingIcon = {
                                 Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))

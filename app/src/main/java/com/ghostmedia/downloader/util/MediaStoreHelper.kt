@@ -3,9 +3,11 @@ package com.ghostmedia.downloader.util
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
@@ -15,18 +17,32 @@ import java.io.FileOutputStream
 object MediaStoreHelper {
 
     fun getAppDownloadDir(context: Context): File {
+        val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        if (publicDir != null) {
+            val ghostDir = File(publicDir, "GhostMedia")
+            if ((ghostDir.exists() || ghostDir.mkdirs()) && ghostDir.canWrite()) {
+                return ghostDir
+            }
+        }
         val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
         return File(base, "GhostMedia").apply { mkdirs() }
     }
 
     fun getAppAudioDir(context: Context): File {
+        val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        if (publicDir != null) {
+            val ghostDir = File(publicDir, "GhostMedia")
+            if ((ghostDir.exists() || ghostDir.mkdirs()) && ghostDir.canWrite()) {
+                return ghostDir
+            }
+        }
         val base = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir
         return File(base, "GhostMediaAudio").apply { mkdirs() }
     }
 
     /**
-     * Copies a completed download or converted audio file into public Android Downloads/Music
-     * via MediaStore (API 29+) so it appears in system file managers and music players.
+     * Indexes or publishes a completed download/audio file into Android's public MediaStore.
+     * Avoids copying the whole file when [sourceFile] already resides in public storage.
      */
     fun publishToMediaStore(
         context: Context,
@@ -34,7 +50,17 @@ object MediaStoreHelper {
         mimeType: String,
         isAudio: Boolean
     ): Uri? {
-        if (!sourceFile.exists() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        if (!sourceFile.exists()) return null
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || isInPublicMediaDirectory(sourceFile)) {
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(sourceFile.absolutePath),
+                arrayOf(mimeType),
+                null
+            )
+            return Uri.fromFile(sourceFile)
+        }
 
         val resolver = context.contentResolver
         val collection = if (isAudio) {
@@ -72,10 +98,24 @@ object MediaStoreHelper {
         }
     }
 
+    private fun isInPublicMediaDirectory(file: File): Boolean {
+        val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+        val publicRoots = listOfNotNull(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+        ).map { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        return publicRoots.any { root -> canonical.startsWith("$root/") || canonical == root }
+    }
+
     /**
-     * Copies a user-picked SAF content:// URI into an app cache file so FFprobe/FFmpeg can read it reliably.
+     * Resolves a direct readable [File] path from [uri] whenever possible (`file://`, SAF `primary:` /
+     * `raw:` documents, or `MediaStore.MediaColumns.DATA`), avoiding an unnecessary full-file copy.
+     * Falls back to copying into the app cache only when the provider path is not directly readable.
      */
     fun copyUriToTempFile(context: Context, uri: Uri): File? {
+        resolveDirectReadableFile(context, uri)?.let { return it }
+
         val resolver = context.contentResolver
         val displayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor ->
@@ -94,6 +134,47 @@ object MediaStoreHelper {
         } catch (_: Exception) {
             null
         }
+    }
+
+    fun resolveDirectReadableFile(context: Context, uri: Uri): File? {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val f = uri.path?.let(::File)
+            if (f != null && f.exists() && f.canRead()) return f
+        }
+
+        if (DocumentsContract.isDocumentUri(context, uri)) {
+            val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+            if (docId != null) {
+                if (docId.startsWith("raw:")) {
+                    val rawFile = File(docId.removePrefix("raw:"))
+                    if (rawFile.exists() && rawFile.canRead()) return rawFile
+                }
+                if (uri.authority == "com.android.externalstorage.documents") {
+                    val split = docId.split(":", limit = 2)
+                    if (split.size == 2 && split[0].equals("primary", ignoreCase = true)) {
+                        val candidate = File(Environment.getExternalStorageDirectory(), split[1])
+                        if (candidate.exists() && candidate.canRead()) return candidate
+                    }
+                }
+            }
+        }
+
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                val dataCol = MediaStore.MediaColumns.DATA
+                context.contentResolver.query(uri, arrayOf(dataCol), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val path = cursor.getString(0)
+                        if (!path.isNullOrBlank()) {
+                            val candidate = File(path)
+                            if (candidate.exists() && candidate.canRead()) return candidate
+                        }
+                    }
+                }
+            }
+        }
+        return null
     }
 
     fun openFileWithExternalApp(context: Context, file: File, mimeType: String?) {

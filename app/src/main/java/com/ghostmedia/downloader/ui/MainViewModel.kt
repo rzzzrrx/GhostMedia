@@ -41,7 +41,7 @@ data class AddDialogState(
     val editableFileName: String = "",
     val threadCount: Int = 8,
     val autoConvert: Boolean = true,
-    val audioFormat: AudioFormat = AudioFormat.MP3,
+    val audioFormat: AudioFormat = AudioFormat.COPY,
     val bitrateKbps: Int = 192,
     val deleteVideoAfterConvert: Boolean = false
 )
@@ -51,7 +51,7 @@ data class ConverterScreenState(
     val selectedFileName: String? = null,
     val isProbing: Boolean = false,
     val probeInfo: MediaProbeInfo? = null,
-    val format: AudioFormat = AudioFormat.MP3,
+    val format: AudioFormat = AudioFormat.COPY,
     val bitrateKbps: Int = 192,
     val deleteOriginal: Boolean = false
 )
@@ -255,7 +255,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             inputPath = path,
             format = st.format,
             bitrateKbps = st.bitrateKbps,
-            deleteOriginal = st.deleteOriginal
+            deleteOriginal = st.deleteOriginal,
+            knownProbeInfo = st.probeInfo
         )
     }
 
