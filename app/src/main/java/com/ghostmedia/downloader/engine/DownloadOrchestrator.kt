@@ -300,19 +300,21 @@ class DownloadOrchestrator(
         scope.launch { dao.clearFinished() }
     }
 
-    private suspend fun scheduleNextQueuedTasks() = queueMutex.withLock {
-        val settings = settingsRepository.settings.first()
-        val runningCount = activeJobs.size
-        val availableSlots = (settings.maxConcurrentDownloads - runningCount).coerceAtLeast(0)
-        if (availableSlots == 0) return
+    private suspend fun scheduleNextQueuedTasks() {
+        queueMutex.withLock {
+            val settings = settingsRepository.settings.first()
+            val runningCount = activeJobs.size
+            val availableSlots = (settings.maxConcurrentDownloads - runningCount).coerceAtLeast(0)
+            if (availableSlots == 0) return
 
-        val queued = dao.getByStatuses(listOf(DownloadStatus.QUEUED)).sortedBy { it.createdAt }
-        queued.take(availableSlots).forEach { task ->
-            val job = scope.launch { executeDownloadTask(task.id) }
-            activeJobs[task.id] = job
-            job.invokeOnCompletion {
-                activeJobs.remove(task.id)
-                scope.launch { scheduleNextQueuedTasks() }
+            val queued = dao.getByStatuses(listOf(DownloadStatus.QUEUED)).sortedBy { it.createdAt }
+            queued.take(availableSlots).forEach { task ->
+                val job = scope.launch { executeDownloadTask(task.id) }
+                activeJobs[task.id] = job
+                job.invokeOnCompletion {
+                    activeJobs.remove(task.id)
+                    scope.launch { scheduleNextQueuedTasks() }
+                }
             }
         }
     }
