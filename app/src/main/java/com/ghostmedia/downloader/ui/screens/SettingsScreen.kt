@@ -10,35 +10,56 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.data.model.ProxyConfig
+import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.settings.AppSettings
+import com.ghostmedia.downloader.engine.network.ProxyUriParser
+import com.ghostmedia.downloader.ui.ProxyUiFeedback
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
+    proxyFeedback: ProxyUiFeedback = ProxyUiFeedback(),
     onThreadsChange: (Int) -> Unit,
     onMaxConcurrentChange: (Int) -> Unit,
     onSpeedLimitChange: (Int) -> Unit,
     onAutoConvertChange: (Boolean) -> Unit,
     onAudioFormatChange: (AudioFormat) -> Unit,
     onBitrateChange: (Int) -> Unit,
-    onDeleteAfterConvertChange: (Boolean) -> Unit
+    onDeleteAfterConvertChange: (Boolean) -> Unit,
+    onGlobalProxyChange: (ProxyConfig) -> Unit = {},
+    onAutoDetectProxy: () -> Unit = {},
+    onClipboardDetectionChange: (Boolean) -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -163,6 +184,47 @@ fun SettingsScreen(
             }
         }
 
+        GlobalProxySettingsCard(
+            currentProxy = settings.globalProxy,
+            feedback = proxyFeedback,
+            onSaveProxy = onGlobalProxyChange,
+            onAutoDetectProxy = onAutoDetectProxy
+        )
+
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Link Capture & Clipboard",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-detect clipboard links")
+                        Text(
+                            text = "Prompts when copied text contains downloadable or batch URLs",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.clipboardDetectionEnabled,
+                        onCheckedChange = onClipboardDetectionChange
+                    )
+                }
+            }
+        }
+
         Card(
             shape = RoundedCornerShape(14.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -187,5 +249,158 @@ fun SettingsScreen(
         }
 
         Spacer(Modifier.height(48.dp))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GlobalProxySettingsCard(
+    currentProxy: ProxyConfig,
+    feedback: ProxyUiFeedback,
+    onSaveProxy: (ProxyConfig) -> Unit,
+    onAutoDetectProxy: () -> Unit
+) {
+    var selectedType by remember(currentProxy) { mutableStateOf(currentProxy.type) }
+    var host by remember(currentProxy) { mutableStateOf(currentProxy.host) }
+    var portText by remember(currentProxy) {
+        mutableStateOf(if (currentProxy.port > 0) currentProxy.port.toString() else "")
+    }
+    var username by remember(currentProxy) { mutableStateOf(currentProxy.username) }
+    var password by remember(currentProxy) { mutableStateOf(currentProxy.password) }
+
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Global Proxy (SOCKS5 / HTTP / HTTPS)",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "Active: ${currentProxy.toDisplayLabel()}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ProxyType.entries.forEach { type ->
+                    FilterChip(
+                        selected = selectedType == type,
+                        onClick = {
+                            selectedType = type
+                            if (type == ProxyType.NONE || type == ProxyType.AUTO) {
+                                onSaveProxy(ProxyConfig(type = type))
+                            }
+                        },
+                        label = { Text(type.label) }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onAutoDetectProxy,
+                    enabled = !feedback.isDetecting
+                ) {
+                    if (feedback.isDetecting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(if (feedback.isDetecting) "Detecting..." else "Auto-Detect Proxy")
+                }
+            }
+
+            if (!feedback.statusMessage.isNullOrBlank()) {
+                Text(
+                    text = feedback.statusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            if (selectedType == ProxyType.HTTP || selectedType == ProxyType.HTTPS || selectedType == ProxyType.SOCKS5) {
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { raw ->
+                        val parsed = if (raw.contains("://") || raw.contains('@')) {
+                            ProxyUriParser.parseProxyString(raw, defaultType = selectedType)
+                        } else null
+                        if (parsed != null) {
+                            selectedType = parsed.type
+                            host = parsed.host
+                            portText = parsed.port.toString()
+                            username = parsed.username
+                            password = parsed.password
+                        } else {
+                            host = raw
+                        }
+                    },
+                    label = { Text("Host or URI (e.g. 127.0.0.1 or socks5://...)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = portText,
+                    onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                    label = { Text("Port (1 - 65535)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("Username (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Password (optional)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                val parsedPort = portText.toIntOrNull() ?: 0
+                Button(
+                    onClick = {
+                        onSaveProxy(
+                            ProxyConfig(
+                                type = selectedType,
+                                host = host.trim(),
+                                port = parsedPort,
+                                username = username,
+                                password = password
+                            )
+                        )
+                    },
+                    enabled = host.isNotBlank() && parsedPort in 1..65535
+                ) {
+                    Text("Save Global Proxy")
+                }
+            }
+        }
     }
 }

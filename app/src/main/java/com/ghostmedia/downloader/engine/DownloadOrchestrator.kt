@@ -11,12 +11,18 @@ import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.data.model.DownloadStatus
 import com.ghostmedia.downloader.data.model.MediaProbeInfo
 import com.ghostmedia.downloader.data.model.ProtocolDownloadConfig
+import com.ghostmedia.downloader.data.model.ProxyConfig
 import com.ghostmedia.downloader.data.model.SourceType
+import com.ghostmedia.downloader.data.model.TaskProxyMode
+import com.ghostmedia.downloader.data.settings.AppSettings
 import com.ghostmedia.downloader.data.settings.SettingsRepository
 import com.ghostmedia.downloader.engine.download.ChunkHttpException
 import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
+import com.ghostmedia.downloader.engine.network.ProxyAutoDetector
+import com.ghostmedia.downloader.engine.network.ProxyClientFactory
+import com.ghostmedia.downloader.engine.network.ProxyDetectionResult
 import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
 import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
 import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
@@ -29,7 +35,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,9 +46,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -77,7 +90,9 @@ class DownloadOrchestrator(
     private val ffmpegConverter: FfmpegAudioConverter,
     private val hlsDashDownloader: HlsDashDownloader? = null,
     private val ftpEngine: FtpDownloadEngine = FtpDownloadEngine(),
-    private val ytDlpEngine: YtDlpEngine? = null
+    private val ytDlpEngine: YtDlpEngine? = null,
+    private val proxyClientFactory: ProxyClientFactory? = null,
+    private val proxyAutoDetector: ProxyAutoDetector = ProxyAutoDetector.forAndroidContext(context)
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
@@ -89,18 +104,44 @@ class DownloadOrchestrator(
 
     val downloads: Flow<List<DownloadTaskEntity>> = dao.observeAll()
 
+    suspend fun detectAutoProxy(): ProxyDetectionResult = withContext(Dispatchers.IO) {
+        proxyAutoDetector.detect(probeLocalhost = true)
+    }
+
+    private fun resolveTaskNetwork(
+        settings: AppSettings,
+        protocolConfig: ProtocolDownloadConfig
+    ): Pair<ProxyConfig, OkHttpClient?> {
+        val effective = proxyAutoDetector.resolveEffectiveProxy(
+            globalProxy = settings.globalProxy,
+            taskMode = protocolConfig.proxyMode,
+            taskCustomProxy = protocolConfig.customProxy,
+            probeLocalhostOnAuto = true
+        )
+        val client = proxyClientFactory?.clientFor(effective, probeLocalhostOnAuto = false)
+        return effective to client
+    }
+
     suspend fun inspectLink(
         url: String,
         password: String? = null,
-        includePlaylist: Boolean = false
+        includePlaylist: Boolean = false,
+        proxyMode: TaskProxyMode = TaskProxyMode.USE_GLOBAL,
+        customProxy: ProxyConfig? = null
     ): Result<List<ResolvedMedia>> {
         return runCatching {
             val settings = settingsRepository.settings.first()
+            val (effectiveProxy, clientOverride) = resolveTaskNetwork(
+                settings,
+                ProtocolDownloadConfig(proxyMode = proxyMode, customProxy = customProxy)
+            )
             linkResolver.resolve(
                 url = url,
                 password = password,
                 userAgent = settings.userAgent,
-                includePlaylist = includePlaylist
+                includePlaylist = includePlaylist,
+                httpClientOverride = clientOverride,
+                proxyConfig = effectiveProxy
             )
         }
     }
@@ -108,90 +149,122 @@ class DownloadOrchestrator(
     fun enqueueFromOptions(options: EnqueueOptions) {
         scope.launch {
             val settings = settingsRepository.settings.first()
-            val taskId = UUID.randomUUID().toString()
-            val placeholder = DownloadTaskEntity(
-                id = taskId,
-                originalUrl = options.url.trim(),
-                headersJson = json.encodeToString(options.customHeaders),
-                fileName = LinkResolver.extractFileName(null, options.url.trim(), null),
-                sourceType = linkResolver.detectSourceType(options.url),
-                threadCount = options.threadCount,
-                status = DownloadStatus.RESOLVING,
-                autoConvertToAudio = options.autoConvertToAudio,
-                audioFormat = options.audioFormat,
-                audioBitrateKbps = options.audioBitrateKbps,
-                deleteVideoAfterConvert = options.deleteVideoAfterConvert
-            )
-            dao.upsert(placeholder)
-            ensureForegroundServiceRunning()
-
-            try {
-                val resolvedList = linkResolver.resolve(
-                    url = options.url.trim(),
-                    password = options.password,
-                    customHeaders = options.customHeaders,
-                    userAgent = settings.userAgent,
-                    includePlaylist = options.protocolConfig.downloadPlaylist
-                )
-
-                // First resolved file reuses placeholder ID; additional GoFile folder items spawn queued tasks
-                resolvedList.forEachIndexed { idx, media ->
-                    val id = if (idx == 0) taskId else UUID.randomUUID().toString()
-                    val preferredName = if (idx == 0 && !options.customFileName.isNullOrBlank()) {
-                        LinkResolver.sanitizeFileName(options.customFileName)
-                    } else {
-                        media.fileName
-                    }
-                    val category = LinkResolver.classifyCategory(preferredName, media.mimeType)
-                    val outputFile = uniqueFile(
-                        MediaStoreHelper.getAppDownloadDir(context, category),
-                        preferredName
-                    )
-                    val shouldAutoConvert = options.autoConvertToAudio &&
-                        LinkResolver.isLikelyVideoFile(outputFile.name, media.mimeType)
-
-                    val resolvedDirect = if (idx == 0 && !options.selectedQualityUrl.isNullOrBlank()) {
-                        options.selectedQualityUrl
-                    } else {
-                        media.directUrl
-                    }
-
-                    val entity = DownloadTaskEntity(
-                        id = id,
-                        originalUrl = media.originalUrl,
-                        resolvedUrl = resolvedDirect,
-                        headersJson = json.encodeToString(media.headers),
-                        fileName = outputFile.name,
-                        mimeType = media.mimeType,
-                        sourceType = media.sourceType,
-                        totalBytes = media.totalBytes,
-                        supportsRange = media.supportsRange,
-                        threadCount = options.threadCount,
-                        status = if (options.startPaused) DownloadStatus.PAUSED else DownloadStatus.QUEUED,
-                        outputFilePath = outputFile.absolutePath,
-                        megaKeyHex = media.megaKeyHex,
-                        megaNonceHex = media.megaNonceHex,
-                        autoConvertToAudio = shouldAutoConvert,
-                        audioFormat = options.audioFormat,
-                        audioBitrateKbps = options.audioBitrateKbps,
-                        deleteVideoAfterConvert = options.deleteVideoAfterConvert,
-                        protocolMetadataJson = json.encodeToString(
-                            options.protocolConfig.copy(isLiveStream = media.isLiveStream)
-                        )
-                    )
-                    dao.upsert(entity)
-                }
-                if (!options.startPaused) {
-                    scheduleNextQueuedTasks()
-                }
-            } catch (e: Exception) {
-                dao.upsert(
-                    placeholder.copy(
-                        status = DownloadStatus.FAILED,
-                        errorMessage = DownloadErrorFormatter.format(e).toDisplayMessage()
-                    )
-                )
+            enqueueSingleOptions(options, settings)
+            if (!options.startPaused) {
+                scheduleNextQueuedTasks()
             }
+        }
+    }
+
+    fun enqueueBatchFromOptions(urls: List<String>, template: EnqueueOptions) {
+        val uniqueUrls = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (uniqueUrls.isEmpty()) return
+        scope.launch {
+            val settings = settingsRepository.settings.first()
+            val semaphore = Semaphore(3)
+            coroutineScope {
+                uniqueUrls.map { url ->
+                    async {
+                        semaphore.withPermit {
+                            enqueueSingleOptions(
+                                template.copy(url = url, customFileName = null),
+                                settings
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
+            if (!template.startPaused) {
+                scheduleNextQueuedTasks()
+            }
+        }
+    }
+
+    private suspend fun enqueueSingleOptions(options: EnqueueOptions, settings: AppSettings) {
+        val taskId = UUID.randomUUID().toString()
+        val placeholder = DownloadTaskEntity(
+            id = taskId,
+            originalUrl = options.url.trim(),
+            headersJson = json.encodeToString(options.customHeaders),
+            fileName = LinkResolver.extractFileName(null, options.url.trim(), null),
+            sourceType = linkResolver.detectSourceType(options.url),
+            threadCount = options.threadCount,
+            status = DownloadStatus.RESOLVING,
+            autoConvertToAudio = options.autoConvertToAudio,
+            audioFormat = options.audioFormat,
+            audioBitrateKbps = options.audioBitrateKbps,
+            deleteVideoAfterConvert = options.deleteVideoAfterConvert,
+            protocolMetadataJson = json.encodeToString(options.protocolConfig)
+        )
+        dao.upsert(placeholder)
+        ensureForegroundServiceRunning()
+
+        try {
+            val (effectiveProxy, clientOverride) = resolveTaskNetwork(settings, options.protocolConfig)
+            val resolvedList = linkResolver.resolve(
+                url = options.url.trim(),
+                password = options.password,
+                customHeaders = options.customHeaders,
+                userAgent = settings.userAgent,
+                includePlaylist = options.protocolConfig.downloadPlaylist,
+                httpClientOverride = clientOverride,
+                proxyConfig = effectiveProxy
+            )
+
+            // First resolved file reuses placeholder ID; additional GoFile folder items spawn queued tasks
+            resolvedList.forEachIndexed { idx, media ->
+                val id = if (idx == 0) taskId else UUID.randomUUID().toString()
+                val preferredName = if (idx == 0 && !options.customFileName.isNullOrBlank()) {
+                    LinkResolver.sanitizeFileName(options.customFileName)
+                } else {
+                    media.fileName
+                }
+                val category = LinkResolver.classifyCategory(preferredName, media.mimeType)
+                val outputFile = uniqueFile(
+                    MediaStoreHelper.getAppDownloadDir(context, category),
+                    preferredName
+                )
+                val shouldAutoConvert = options.autoConvertToAudio &&
+                    LinkResolver.isLikelyVideoFile(outputFile.name, media.mimeType)
+
+                val resolvedDirect = if (idx == 0 && !options.selectedQualityUrl.isNullOrBlank()) {
+                    options.selectedQualityUrl
+                } else {
+                    media.directUrl
+                }
+
+                val entity = DownloadTaskEntity(
+                    id = id,
+                    originalUrl = media.originalUrl,
+                    resolvedUrl = resolvedDirect,
+                    headersJson = json.encodeToString(media.headers),
+                    fileName = outputFile.name,
+                    mimeType = media.mimeType,
+                    sourceType = media.sourceType,
+                    totalBytes = media.totalBytes,
+                    supportsRange = media.supportsRange,
+                    threadCount = options.threadCount,
+                    status = if (options.startPaused) DownloadStatus.PAUSED else DownloadStatus.QUEUED,
+                    outputFilePath = outputFile.absolutePath,
+                    megaKeyHex = media.megaKeyHex,
+                    megaNonceHex = media.megaNonceHex,
+                    autoConvertToAudio = shouldAutoConvert,
+                    audioFormat = options.audioFormat,
+                    audioBitrateKbps = options.audioBitrateKbps,
+                    deleteVideoAfterConvert = options.deleteVideoAfterConvert,
+                    protocolMetadataJson = json.encodeToString(
+                        options.protocolConfig.copy(isLiveStream = media.isLiveStream)
+                    )
+                )
+                dao.upsert(entity)
+            }
+        } catch (e: Exception) {
+            dao.upsert(
+                placeholder.copy(
+                    status = DownloadStatus.FAILED,
+                    errorMessage = DownloadErrorFormatter.format(e).toDisplayMessage()
+                )
+            )
         }
     }
 
@@ -264,11 +337,17 @@ class DownloadOrchestrator(
             ensureForegroundServiceRunning()
 
             try {
+                val existingProtocolConfig = runCatching {
+                    json.decodeFromString<ProtocolDownloadConfig>(existing.protocolMetadataJson)
+                }.getOrDefault(ProtocolDownloadConfig())
+                val (effectiveProxy, clientOverride) = resolveTaskNetwork(settings, existingProtocolConfig)
                 val resolved = linkResolver.resolve(
                     url = trimmedUrl,
                     password = password,
                     customHeaders = customHeaders,
-                    userAgent = settings.userAgent
+                    userAgent = settings.userAgent,
+                    httpClientOverride = clientOverride,
+                    proxyConfig = effectiveProxy
                 ).first()
 
                 if (existing.totalBytes > 0L && resolved.totalBytes > 0L && existing.totalBytes != resolved.totalBytes) {
@@ -474,11 +553,18 @@ class DownloadOrchestrator(
         try {
             // Re-resolve Mega/GoFile URL if resuming after a long pause where CDN URL may have expired
             var currentTask = initialTask
+            val protocolConfig = runCatching {
+                json.decodeFromString<ProtocolDownloadConfig>(currentTask.protocolMetadataJson)
+            }.getOrDefault(ProtocolDownloadConfig())
+            val (effectiveProxy, clientOverride) = resolveTaskNetwork(settings, protocolConfig)
+
             if (currentTask.resolvedUrl.isNullOrBlank()) {
                 dao.update(currentTask.copy(status = DownloadStatus.RESOLVING))
                 val resolved = linkResolver.resolve(
                     url = currentTask.originalUrl,
-                    userAgent = settings.userAgent
+                    userAgent = settings.userAgent,
+                    httpClientOverride = clientOverride,
+                    proxyConfig = effectiveProxy
                 ).first()
                 val category = LinkResolver.classifyCategory(resolved.fileName, resolved.mimeType)
                 // Preserve existing partial file path if resuming from saved chunks
@@ -514,9 +600,6 @@ class DownloadOrchestrator(
             }.getOrDefault(emptyList())
 
             val targetFile = File(currentTask.outputFilePath)
-            val protocolConfig = runCatching {
-                json.decodeFromString<ProtocolDownloadConfig>(currentTask.protocolMetadataJson)
-            }.getOrDefault(ProtocolDownloadConfig())
 
             val onProgressSnapshot: suspend (DownloadProgressSnapshot) -> Unit = { snapshot ->
                 val now = System.currentTimeMillis()
@@ -543,6 +626,7 @@ class DownloadOrchestrator(
                         threadCount = currentTask.threadCount,
                         isLiveRecording = protocolConfig.isLiveStream,
                         liveDurationLimitSec = protocolConfig.liveDurationLimitSec,
+                        httpClientOverride = clientOverride,
                         onProgress = onProgressSnapshot
                     )
                 }
@@ -556,6 +640,7 @@ class DownloadOrchestrator(
                         selectedVideoId = protocolConfig.selectedQualityId,
                         selectedAudioId = protocolConfig.selectedAudioUrl,
                         speedLimitKbPerSec = settings.speedLimitKbPerSec,
+                        httpClientOverride = clientOverride,
                         onProgress = onProgressSnapshot
                     )
                 }
@@ -564,6 +649,7 @@ class DownloadOrchestrator(
                         url = currentTask.resolvedUrl ?: currentTask.originalUrl,
                         outputFile = targetFile,
                         resumeOffset = currentTask.downloadedBytes,
+                        proxyConfig = effectiveProxy,
                         onProgress = onProgressSnapshot
                     )
                 }
@@ -577,6 +663,8 @@ class DownloadOrchestrator(
                         downloadSubtitles = protocolConfig.downloadSubtitles,
                         downloadPlaylist = protocolConfig.downloadPlaylist,
                         speedLimitKbPerSec = settings.speedLimitKbPerSec,
+                        proxyUrl = effectiveProxy.toProxyUrl(),
+                        httpClientOverride = clientOverride,
                         onProgress = onProgressSnapshot
                     )
                 }
@@ -592,6 +680,7 @@ class DownloadOrchestrator(
                         megaKeyHex = currentTask.megaKeyHex,
                         megaNonceHex = currentTask.megaNonceHex,
                         speedLimitKbPerSec = settings.speedLimitKbPerSec,
+                        httpClientOverride = clientOverride,
                         onProgress = onProgressSnapshot
                     )
                 }
@@ -621,16 +710,32 @@ class DownloadOrchestrator(
                 verificationNote = "Verified ${verification.algorithm.label}: ${verification.actual.take(12)}..."
             }
 
-            // Export video/file to public MediaStore Downloads/GhostMedia/{Videos,Musics,Others}
+            // Export video/file to custom folder if chosen, otherwise public MediaStore Downloads/GhostMedia/{Videos,Musics,Others}
             val latest = dao.getById(taskId) ?: currentTask
             val category = LinkResolver.classifyCategory(latest.fileName, latest.mimeType)
-            MediaStoreHelper.publishToMediaStore(
-                context = context,
-                sourceFile = targetFile,
-                mimeType = latest.mimeType ?: "application/octet-stream",
-                isAudio = false,
-                category = category
-            )
+            val protocolConfig = latest.protocolConfigJson?.let {
+                runCatching { json.decodeFromString<ProtocolDownloadConfig>(it) }.getOrNull()
+            }
+            val customFolderUri = protocolConfig?.customFolderUri
+            val exportedCustom = if (!customFolderUri.isNullOrBlank()) {
+                MediaStoreHelper.exportToTreeUri(
+                    context = context,
+                    sourceFile = targetFile,
+                    treeUriString = customFolderUri,
+                    mimeType = latest.mimeType ?: "application/octet-stream"
+                ) != null
+            } else {
+                false
+            }
+            if (!exportedCustom) {
+                MediaStoreHelper.publishToMediaStore(
+                    context = context,
+                    sourceFile = targetFile,
+                    mimeType = latest.mimeType ?: "application/octet-stream",
+                    isAudio = false,
+                    category = category
+                )
+            }
 
             if (latest.autoConvertToAudio) {
                 runConversionForTask(latest)

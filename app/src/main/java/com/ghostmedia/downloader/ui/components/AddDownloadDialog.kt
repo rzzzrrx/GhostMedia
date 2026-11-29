@@ -1,5 +1,9 @@
 package com.ghostmedia.downloader.ui.components
 
+import androidx.compose.foundation.clickable
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -12,12 +16,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -28,9 +37,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.model.StreamQualityOption
+import com.ghostmedia.downloader.data.model.TaskProxyMode
 import com.ghostmedia.downloader.ui.AddDialogState
 import com.ghostmedia.downloader.util.MediaStoreHelper
 
@@ -39,6 +54,10 @@ import com.ghostmedia.downloader.util.MediaStoreHelper
 fun AddDownloadDialog(
     state: AddDialogState,
     onDismiss: () -> Unit,
+    onBatchModeChange: (Boolean) -> Unit = {},
+    onBatchTextChange: (String) -> Unit = {},
+    onToggleBatchItem: (String) -> Unit = {},
+    onPasteFromClipboard: (String?) -> Unit = {},
     onUrlChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
     onFileNameChange: (String) -> Unit,
@@ -54,10 +73,41 @@ fun AddDownloadDialog(
     onLiveDurationChange: (String) -> Unit = {},
     onExpectedHashChange: (String) -> Unit = {},
     onHashAlgorithmChange: (String) -> Unit = {},
+    onProxyModeChange: (TaskProxyMode) -> Unit = {},
+    onCustomProxyTypeChange: (ProxyType) -> Unit = {},
+    onCustomProxyHostChange: (String) -> Unit = {},
+    onCustomProxyPortChange: (String) -> Unit = {},
+    onCustomProxyUsernameChange: (String) -> Unit = {},
+    onCustomProxyPasswordChange: (String) -> Unit = {},
+    onAutoDetectProxy: () -> Unit = {},
+    onFolderChange: (String?) -> Unit = {},
     onStartNow: () -> Unit,
     onQueuePaused: () -> Unit
 ) {
     if (!state.isVisible) return
+
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            onFolderChange(uri.toString())
+        }
+    }
+
+    val clipboardManager = LocalClipboardManager.current
+    val selectedBatchCount = state.selectedBatchUrls.size
+    val canSubmit = if (state.isBatchMode) {
+        selectedBatchCount > 0
+    } else {
+        state.url.isNotBlank()
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -69,148 +119,341 @@ fun AddDownloadDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                OutlinedTextField(
-                    value = state.url,
-                    onValueChange = onUrlChange,
-                    label = { Text("URL (Direct, Mega, GoFile, HLS/DASH, FTP, YT/Bilibili)") },
-                    singleLine = false,
-                    maxLines = 3,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    OutlinedButton(
-                        onClick = onProbe,
-                        enabled = !state.isProbing && state.url.isNotBlank()
-                    ) {
-                        if (state.isProbing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(Modifier.width(8.dp))
-                        }
-                        Text(if (state.isProbing) "Resolving..." else "Fetch File Info")
-                    }
-
-                    if (state.resolvedItems.isNotEmpty()) {
-                        val first = state.resolvedItems.first()
-                        AssistChip(
-                            onClick = {},
-                            label = {
-                                Text(
-                                    "${first.sourceType.name} • ${MediaStoreHelper.formatBytes(first.totalBytes)}"
-                                )
-                            }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = !state.isBatchMode,
+                            onClick = { onBatchModeChange(false) },
+                            label = { Text("Single") }
+                        )
+                        FilterChip(
+                            selected = state.isBatchMode,
+                            onClick = { onBatchModeChange(true) },
+                            label = { Text("Batch") }
                         )
                     }
-                }
-
-                if (state.probeError != null) {
-                    Text(
-                        text = state.probeError,
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall
+                    AssistChip(
+                        onClick = {
+                            val clip = clipboardManager.getText()?.text
+                            onPasteFromClipboard(clip)
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Default.ContentPaste, null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("Paste") }
                     )
                 }
 
-                if (state.resolvedItems.size > 1) {
+                if (state.isBatchMode) {
+                    OutlinedTextField(
+                        value = state.batchUrlsText,
+                        onValueChange = onBatchTextChange,
+                        label = { Text("Batch URLs (one per line or mixed text)") },
+                        singleLine = false,
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Text(
-                        text = "Detected ${state.resolvedItems.size} files in folder — all will be queued.",
+                        text = "Detected ${state.parsedBatchItems.size} link(s) • $selectedBatchCount selected",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
-                }
-
-                OutlinedTextField(
-                    value = state.editableFileName,
-                    onValueChange = onFileNameChange,
-                    label = { Text("File name (optional override)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                if (state.url.contains("gofile.io", ignoreCase = true)) {
+                    state.parsedBatchItems.forEach { item ->
+                        val isSelected = item.url !in state.excludedBatchUrls
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onToggleBatchItem(item.url) }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = isSelected,
+                                onCheckedChange = { onToggleBatchItem(item.url) }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${item.sourceType.name} • ${item.suggestedFileName}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = item.url,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                } else {
                     OutlinedTextField(
-                        value = state.password,
-                        onValueChange = onPasswordChange,
-                        label = { Text("GoFile Password (optional)") },
+                        value = state.url,
+                        onValueChange = onUrlChange,
+                        label = { Text("URL (Direct, Mega, GoFile, HLS/DASH, FTP, YT/Bilibili)") },
+                        singleLine = false,
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = onProbe,
+                            enabled = !state.isProbing && state.url.isNotBlank()
+                        ) {
+                            if (state.isProbing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text(if (state.isProbing) "Resolving..." else "Fetch File Info")
+                        }
+
+                        if (state.resolvedItems.isNotEmpty()) {
+                            val first = state.resolvedItems.first()
+                            AssistChip(
+                                onClick = {},
+                                label = {
+                                    Text(
+                                        "${first.sourceType.name} • ${MediaStoreHelper.formatBytes(first.totalBytes)}"
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    if (state.probeError != null) {
+                        Text(
+                            text = state.probeError,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+
+                    if (state.resolvedItems.size > 1) {
+                        Text(
+                            text = "Detected ${state.resolvedItems.size} files in folder — all will be queued.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = state.editableFileName,
+                        onValueChange = onFileNameChange,
+                        label = { Text("File name (optional override)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    val folderLabel = MediaStoreHelper.formatFolderUriForDisplay(state.customFolderUri)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Save to",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                            Text(
+                                text = folderLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (state.customFolderUri != null) {
+                                TextButton(onClick = { onFolderChange(null) }) {
+                                    Text("Reset")
+                                }
+                            }
+                            OutlinedButton(onClick = { folderPickerLauncher.launch(null) }) {
+                                Text("Choose")
+                            }
+                        }
+                    }
+
+                    if (state.url.contains("gofile.io", ignoreCase = true)) {
+                        OutlinedTextField(
+                            value = state.password,
+                            onValueChange = onPasswordChange,
+                            label = { Text("GoFile Password (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    val qualities = state.resolvedItems.firstOrNull()?.availableQualities.orEmpty()
+                    if (qualities.isNotEmpty()) {
+                        Text("Stream Quality", style = MaterialTheme.typography.labelMedium)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            qualities.forEach { q ->
+                                FilterChip(
+                                    selected = state.selectedQuality?.id == q.id,
+                                    onClick = { onQualityChange(q) },
+                                    label = { Text(q.label) }
+                                )
+                            }
+                        }
+                    }
+
+                    val isVideoSite = state.url.contains("youtube.com", ignoreCase = true) ||
+                        state.url.contains("youtu.be", ignoreCase = true) ||
+                        state.url.contains("bilibili.com", ignoreCase = true) ||
+                        state.url.contains("b23.tv", ignoreCase = true)
+                    if (isVideoSite) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Download subtitles (optional)", style = MaterialTheme.typography.bodySmall)
+                            Switch(checked = state.downloadSubtitles, onCheckedChange = onSubtitlesChange)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Download full playlist (optional)", style = MaterialTheme.typography.bodySmall)
+                            Switch(checked = state.downloadPlaylist, onCheckedChange = onPlaylistChange)
+                        }
+                    }
+
+                    val isHls = state.url.substringBefore('?').lowercase().endsWith(".m3u8") ||
+                        state.resolvedItems.firstOrNull()?.isLiveStream == true
+                    if (isHls) {
+                        OutlinedTextField(
+                            value = state.liveDurationLimitMinutes,
+                            onValueChange = onLiveDurationChange,
+                            label = { Text("Live M3U8 duration limit (minutes, optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = state.expectedHash,
+                        onValueChange = onExpectedHashChange,
+                        label = { Text("Expected Hash MD5/SHA1/SHA256 (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (state.expectedHash.isNotBlank()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("AUTO", "MD5", "SHA1", "SHA256").forEach { alg ->
+                                FilterChip(
+                                    selected = state.hashAlgorithm == alg,
+                                    onClick = { onHashAlgorithmChange(alg) },
+                                    label = { Text(alg) }
+                                )
+                            }
+                        }
+                    }
                 }
 
-                val qualities = state.resolvedItems.firstOrNull()?.availableQualities.orEmpty()
-                if (qualities.isNotEmpty()) {
-                    Text("Stream Quality", style = MaterialTheme.typography.labelMedium)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Proxy (Per-Task)", style = MaterialTheme.typography.labelLarge)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        qualities.forEach { q ->
+                        TaskProxyMode.entries.forEach { mode ->
                             FilterChip(
-                                selected = state.selectedQuality?.id == q.id,
-                                onClick = { onQualityChange(q) },
-                                label = { Text(q.label) }
+                                selected = state.proxyMode == mode,
+                                onClick = { onProxyModeChange(mode) },
+                                label = { Text(mode.label) }
                             )
                         }
                     }
-                }
-
-                val isVideoSite = state.url.contains("youtube.com", ignoreCase = true) ||
-                    state.url.contains("youtu.be", ignoreCase = true) ||
-                    state.url.contains("bilibili.com", ignoreCase = true) ||
-                    state.url.contains("b23.tv", ignoreCase = true)
-                if (isVideoSite) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Download subtitles (optional)", style = MaterialTheme.typography.bodySmall)
-                        Switch(checked = state.downloadSubtitles, onCheckedChange = onSubtitlesChange)
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Download full playlist (optional)", style = MaterialTheme.typography.bodySmall)
-                        Switch(checked = state.downloadPlaylist, onCheckedChange = onPlaylistChange)
-                    }
-                }
-
-                val isHls = state.url.substringBefore('?').lowercase().endsWith(".m3u8") ||
-                    state.resolvedItems.firstOrNull()?.isLiveStream == true
-                if (isHls) {
-                    OutlinedTextField(
-                        value = state.liveDurationLimitMinutes,
-                        onValueChange = onLiveDurationChange,
-                        label = { Text("Live M3U8 duration limit (minutes, optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                OutlinedTextField(
-                    value = state.expectedHash,
-                    onValueChange = onExpectedHashChange,
-                    label = { Text("Expected Hash MD5/SHA1/SHA256 (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (state.expectedHash.isNotBlank()) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("AUTO", "MD5", "SHA1", "SHA256").forEach { alg ->
-                            FilterChip(
-                                selected = state.hashAlgorithm == alg,
-                                onClick = { onHashAlgorithmChange(alg) },
-                                label = { Text(alg) }
+                    if (state.proxyMode == TaskProxyMode.CUSTOM) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf(ProxyType.SOCKS5, ProxyType.HTTP, ProxyType.HTTPS, ProxyType.AUTO).forEach { pType ->
+                                FilterChip(
+                                    selected = state.customProxyType == pType,
+                                    onClick = { onCustomProxyTypeChange(pType) },
+                                    label = { Text(pType.label) }
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onAutoDetectProxy,
+                            enabled = !state.isDetectingProxy
+                        ) {
+                            if (state.isDetectingProxy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(if (state.isDetectingProxy) "Detecting..." else "Auto-Detect Proxy")
+                        }
+                        if (!state.proxyAutoDetectNote.isNullOrBlank()) {
+                            Text(
+                                text = state.proxyAutoDetectNote,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
                             )
+                        }
+                        if (state.customProxyType != ProxyType.AUTO && state.customProxyType != ProxyType.NONE) {
+                            OutlinedTextField(
+                                value = state.customProxyHost,
+                                onValueChange = onCustomProxyHostChange,
+                                label = { Text("Proxy host or URI") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = state.customProxyPort,
+                                onValueChange = onCustomProxyPortChange,
+                                label = { Text("Port") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = state.customProxyUsername,
+                                    onValueChange = onCustomProxyUsernameChange,
+                                    label = { Text("User") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = state.customProxyPassword,
+                                    onValueChange = onCustomProxyPasswordChange,
+                                    label = { Text("Pass") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                         }
                     }
                 }
@@ -299,15 +542,15 @@ fun AddDownloadDialog(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(
                     onClick = onQueuePaused,
-                    enabled = state.url.isNotBlank()
+                    enabled = canSubmit
                 ) {
-                    Text("Queue")
+                    Text(if (state.isBatchMode) "Queue ($selectedBatchCount)" else "Queue")
                 }
                 Button(
                     onClick = onStartNow,
-                    enabled = state.url.isNotBlank()
+                    enabled = canSubmit
                 ) {
-                    Text("Start")
+                    Text(if (state.isBatchMode) "Start ($selectedBatchCount)" else "Start")
                 }
             }
         },

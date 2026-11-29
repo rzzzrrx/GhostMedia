@@ -37,7 +37,17 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
 
+        <!-- Transparent popup activity for browser/external download intents -->
+        <activity
+            android:name=".QuickAddDownloadActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.GhostMediaDownloader.Dialog"
+            android:windowSoftInputMode="adjustResize">
             <!-- Intercept shared URLs from Chrome, Mega, Telegram, etc. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -70,7 +80,7 @@
             android:name=".ExternalDownloaderAlias"
             android:exported="true"
             android:label="GhostMedia Downloader"
-            android:targetActivity=".MainActivity">
+            android:targetActivity=".QuickAddDownloadActivity">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

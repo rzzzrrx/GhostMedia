@@ -1,6 +1,7 @@
 package com.ghostmedia.downloader
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -73,6 +74,8 @@ class MainActivity : ComponentActivity() {
                 val sniffedLinks by viewModel.sniffedLinks.collectAsState()
                 val converterState by viewModel.converterState.collectAsState()
                 val standaloneConversion by viewModel.standaloneConversion.collectAsState()
+                val clipboardDetection by viewModel.clipboardDetection.collectAsState()
+                val proxyFeedback by viewModel.proxyFeedback.collectAsState()
 
                 Scaffold(
                     topBar = {
@@ -126,6 +129,10 @@ class MainActivity : ComponentActivity() {
                         when (selectedTab) {
                             AppTab.DOWNLOADS -> DownloadsScreen(
                                 tasks = downloads,
+                                clipboardDetection = clipboardDetection,
+                                onAcceptClipboard = viewModel::acceptClipboardBanner,
+                                onDismissClipboard = viewModel::dismissClipboardBanner,
+                                onOpenBatchAdd = { viewModel.openAddDialog(batchMode = true) },
                                 onPause = viewModel::pauseDownload,
                                 onResume = viewModel::resumeDownload,
                                 onUpdateLink = viewModel::updateTaskLink,
@@ -158,13 +165,17 @@ class MainActivity : ComponentActivity() {
                             )
                             AppTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
+                                proxyFeedback = proxyFeedback,
                                 onThreadsChange = viewModel::setDefaultThreads,
                                 onMaxConcurrentChange = viewModel::setMaxConcurrent,
                                 onSpeedLimitChange = viewModel::setSpeedLimitKb,
                                 onAutoConvertChange = viewModel::setDefaultAutoConvert,
                                 onAudioFormatChange = viewModel::setDefaultAudioFormat,
                                 onBitrateChange = viewModel::setDefaultBitrate,
-                                onDeleteAfterConvertChange = viewModel::setDeleteAfterConvert
+                                onDeleteAfterConvertChange = viewModel::setDeleteAfterConvert,
+                                onGlobalProxyChange = viewModel::setGlobalProxy,
+                                onAutoDetectProxy = viewModel::autoDetectGlobalProxy,
+                                onClipboardDetectionChange = viewModel::setClipboardDetectionEnabled
                             )
                         }
                     }
@@ -172,6 +183,10 @@ class MainActivity : ComponentActivity() {
                     AddDownloadDialog(
                         state = addDialog,
                         onDismiss = viewModel::closeAddDialog,
+                        onBatchModeChange = viewModel::updateDialogBatchMode,
+                        onBatchTextChange = viewModel::updateDialogBatchText,
+                        onToggleBatchItem = viewModel::toggleBatchItemSelected,
+                        onPasteFromClipboard = viewModel::pasteIntoDialogFromClipboardText,
                         onUrlChange = viewModel::updateDialogUrl,
                         onPasswordChange = viewModel::updateDialogPassword,
                         onFileNameChange = viewModel::updateDialogFileName,
@@ -187,6 +202,14 @@ class MainActivity : ComponentActivity() {
                         onLiveDurationChange = viewModel::updateDialogLiveDurationMinutes,
                         onExpectedHashChange = viewModel::updateDialogExpectedHash,
                         onHashAlgorithmChange = viewModel::updateDialogHashAlgorithm,
+                        onProxyModeChange = viewModel::updateDialogProxyMode,
+                        onCustomProxyTypeChange = viewModel::updateDialogCustomProxyType,
+                        onCustomProxyHostChange = viewModel::updateDialogCustomProxyHost,
+                        onCustomProxyPortChange = viewModel::updateDialogCustomProxyPort,
+                        onCustomProxyUsernameChange = viewModel::updateDialogCustomProxyUsername,
+                        onCustomProxyPasswordChange = viewModel::updateDialogCustomProxyPassword,
+                        onAutoDetectProxy = viewModel::autoDetectDialogProxy,
+                        onFolderChange = viewModel::updateDialogFolderUri,
                         onStartNow = { viewModel.submitDownload(startPaused = false) },
                         onQueuePaused = { viewModel.submitDownload(startPaused = true) }
                     )
@@ -195,9 +218,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            checkClipboardForLinks()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    private fun checkClipboardForLinks() {
+        runCatching {
+            val cm = getSystemService(ClipboardManager::class.java) ?: return
+            if (!cm.hasPrimaryClip()) return
+            val clipText = cm.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(this)
+                ?.toString()
+            viewModel.checkClipboardText(clipText)
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {

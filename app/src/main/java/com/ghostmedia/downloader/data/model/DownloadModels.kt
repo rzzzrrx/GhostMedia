@@ -26,6 +26,64 @@ data class StreamQualityOption(
 )
 
 @Serializable
+enum class ProxyType(val label: String) {
+    NONE("None"),
+    AUTO("Auto-Detect"),
+    HTTP("HTTP"),
+    HTTPS("HTTPS"),
+    SOCKS5("SOCKS5")
+}
+
+@Serializable
+enum class TaskProxyMode(val label: String) {
+    USE_GLOBAL("Global"),
+    DIRECT("Direct"),
+    CUSTOM("Custom")
+}
+
+@Serializable
+data class ProxyConfig(
+    val type: ProxyType = ProxyType.NONE,
+    val host: String = "",
+    val port: Int = 0,
+    val username: String = "",
+    val password: String = ""
+) {
+    val isExplicitProxy: Boolean
+        get() = (type == ProxyType.HTTP || type == ProxyType.HTTPS || type == ProxyType.SOCKS5) &&
+            host.isNotBlank() && port in 1..65535
+
+    val isEnabled: Boolean
+        get() = type == ProxyType.AUTO || isExplicitProxy
+
+    fun toProxyUrl(): String? {
+        if (!isExplicitProxy) return null
+        val scheme = when (type) {
+            ProxyType.HTTP -> "http"
+            ProxyType.HTTPS -> "https"
+            ProxyType.SOCKS5 -> "socks5"
+            ProxyType.NONE, ProxyType.AUTO -> return null
+        }
+        val auth = if (username.isNotBlank()) {
+            val encUser = java.net.URLEncoder.encode(username, "UTF-8")
+            val encPass = java.net.URLEncoder.encode(password, "UTF-8")
+            "$encUser:$encPass@"
+        } else {
+            ""
+        }
+        val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        return "$scheme://$auth$formattedHost:$port"
+    }
+
+    fun toDisplayLabel(): String = when (type) {
+        ProxyType.NONE -> "Direct"
+        ProxyType.AUTO -> "Auto-Detect"
+        ProxyType.HTTP, ProxyType.HTTPS, ProxyType.SOCKS5 ->
+            if (isExplicitProxy) "${type.label} $host:$port" else "${type.label} (incomplete)"
+    }
+}
+
+@Serializable
 data class ProtocolDownloadConfig(
     val selectedQualityId: String? = null,
     val selectedQualityLabel: String? = null,
@@ -35,7 +93,10 @@ data class ProtocolDownloadConfig(
     val isLiveStream: Boolean = false,
     val liveDurationLimitSec: Long = 0L,
     val expectedHash: String? = null,
-    val expectedHashAlgorithm: String? = null
+    val expectedHashAlgorithm: String? = null,
+    val proxyMode: TaskProxyMode = TaskProxyMode.USE_GLOBAL,
+    val customProxy: ProxyConfig? = null,
+    val customFolderUri: String? = null
 )
 
 enum class DownloadCategory(val folderName: String) {

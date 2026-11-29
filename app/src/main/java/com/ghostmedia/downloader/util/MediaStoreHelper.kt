@@ -107,6 +107,43 @@ object MediaStoreHelper {
         }
     }
 
+    fun formatFolderUriForDisplay(uriString: String?): String {
+        if (uriString.isNullOrBlank()) return "Default (GhostMedia)"
+        val decoded = Uri.decode(uriString)
+        val treePart = decoded.substringAfter("/tree/", missingDelimiterValue = decoded)
+        val pathPart = treePart.substringAfter(':', missingDelimiterValue = treePart)
+        return pathPart.ifBlank { decoded }
+    }
+
+    fun exportToTreeUri(
+        context: Context,
+        sourceFile: File,
+        treeUriString: String,
+        mimeType: String
+    ): Uri? {
+        if (!sourceFile.exists() || treeUriString.isBlank()) return null
+        val treeUri = runCatching { Uri.parse(treeUriString) }.getOrNull() ?: return null
+        val resolver = context.contentResolver
+        return try {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            val createdUri = DocumentsContract.createDocument(
+                resolver,
+                parentDocUri,
+                mimeType,
+                sourceFile.name
+            ) ?: return null
+            resolver.openOutputStream(createdUri)?.use { out ->
+                sourceFile.inputStream().use { input ->
+                    input.copyTo(out, bufferSize = 64 * 1024)
+                }
+            } ?: return null
+            createdUri
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun isInPublicMediaDirectory(file: File): Boolean {
         val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
         val publicRoots = listOfNotNull(

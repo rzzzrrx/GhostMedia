@@ -4,6 +4,7 @@ import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.engine.resolver.MegaCrypto
 import com.ghostmedia.downloader.engine.resolver.hexToBytes
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,6 +25,7 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -34,37 +36,91 @@ data class DownloadProgressSnapshot(
     val chunks: List<ChunkSegment>
 )
 
+data class BandwidthChunkPlan(
+    val targetThreads: Int,
+    val chunkSizeBytes: Long,
+    val chunks: List<ChunkSegment>
+)
+
+/**
+ * Rolling EWMA bandwidth estimator shared across downloads so the engine can size chunks
+ * and initial concurrency without redundant probing when recent throughput is already known.
+ */
+class BandwidthEstimator(
+    private val alpha: Double = 0.35
+) {
+    private val lock = Any()
+    private var ewmaBytesPerSec: Double = 0.0
+
+    fun currentBps(): Long = synchronized(lock) { ewmaBytesPerSec.toLong() }
+
+    fun recordSample(bytes: Long, elapsedNs: Long): Long {
+        if (bytes < MIN_SAMPLE_BYTES || elapsedNs < MIN_SAMPLE_ELAPSED_NS) {
+            return currentBps()
+        }
+        val sampleBps = (bytes.toDouble() * 1_000_000_000.0) / elapsedNs.toDouble()
+        synchronized(lock) {
+            ewmaBytesPerSec = if (ewmaBytesPerSec <= 0.0) {
+                sampleBps
+            } else {
+                alpha * sampleBps + (1.0 - alpha) * ewmaBytesPerSec
+            }
+            return ewmaBytesPerSec.toLong()
+        }
+    }
+
+    companion object {
+        private const val MIN_SAMPLE_BYTES = 32L * 1024L
+        private const val MIN_SAMPLE_ELAPSED_NS = 100_000L // 0.1 ms
+    }
+}
+
 internal class ChunkHttpException(
     val statusCode: Int,
     val retryAfterMs: Long?,
     message: String
 ) : IOException(message) {
     val isRateLimited: Boolean get() = statusCode == 429
-    val isRetryable: Boolean get() = statusCode == 429 || statusCode == 408 || statusCode >= 500
+    val isThrottled: Boolean get() = statusCode == 429 || statusCode == 503 || statusCode == 420 || statusCode == 509
+    val isRetryable: Boolean get() = isThrottled || statusCode == 408 || statusCode >= 500
 }
 
 /**
  * IDM / Ghost-Downloader-3 inspired zero-merge multi-connection segmented downloader:
  * - Pre-allocates a single target file (`RandomAccessFile.setLength`).
  * - Multiple worker coroutines write directly to their byte offsets (zero post-download merge).
- * - Dynamic work-stealing splits the largest remaining active chunk when a worker finishes early.
- * - Per-chunk isolated retries (exponential backoff 1s, 2s, 4s, 8s, 16s up to 5 retries) on
- *   HTTP 429, unexpected end of stream, or network errors, respecting `Retry-After` and reducing
- *   active worker concurrency on repeated 429 responses without failing healthy sibling chunks.
+ * - Auto bandwidth detection probes initial throughput on larger files (zero wasted bytes) or uses
+ *   EWMA bandwidth history to size chunks and initial thread concurrency.
+ * - Dynamic thread allocation: proactively splits faster active segments when spare thread capacity
+ *   exists, performs work-stealing on large/fast remaining chunks, and scales worker concurrency
+ *   down on explicit HTTP throttling (429/503/420/509) or sustained throughput degradation.
+ * - Per-chunk isolated retries (exponential backoff 1s, 2s, 4s, 8s, 16s up to 5 retries) respecting
+ *   `Retry-After` without failing healthy sibling chunks.
  * - Optional streaming AES-128-CTR decryption at arbitrary chunk offsets for Mega.nz files.
  */
 class SegmentedDownloadEngine(
     private val httpClient: OkHttpClient,
-    private val backoffDelayFn: suspend (Long) -> Unit = { ms -> delay(ms) }
+    private val backoffDelayFn: suspend (Long) -> Unit = { ms -> delay(ms) },
+    private val bandwidthEstimator: BandwidthEstimator = BandwidthEstimator(),
+    private val autoBandwidthProbeThresholdBytes: Long = AUTO_BANDWIDTH_PROBE_MIN_BYTES
 ) {
     companion object {
-        const val MIN_SPLIT_BYTES = 512L * 1024L      // 512 KB minimum file size for splitting
-        const val MIN_STEAL_BYTES = 512L * 1024L      // 512 KB minimum remaining to steal half
-        const val BLOCK_ALIGN_BYTES = 4096L           // 4 KB aligned (also multiple of 16 for AES-CTR)
-        const val BUFFER_SIZE = 64 * 1024             // 64 KB socket read buffer
+        const val MIN_SPLIT_BYTES = 512L * 1024L          // 512 KB minimum file size for splitting
+        const val MIN_STEAL_BYTES = 512L * 1024L          // 512 KB minimum remaining to steal half
+        const val MIN_FAST_SPLIT_BYTES = 1024L * 1024L    // 1 MB minimum remaining to proactively split a fast segment
+        const val MIN_BANDWIDTH_CHUNK_BYTES = 512L * 1024L
+        const val MAX_BANDWIDTH_CHUNK_BYTES = 16L * 1024L * 1024L
+        const val AUTO_BANDWIDTH_PROBE_MIN_BYTES = 4L * 1024L * 1024L
+        const val PROBE_CHUNK_BYTES = 512L * 1024L
+        const val MAX_PLANNED_CHUNKS = 64
+        const val TARGET_CHUNK_DURATION_SEC = 3L
+        const val THROTTLE_COOLDOWN_MS = 5000L
+        const val BLOCK_ALIGN_BYTES = 4096L               // 4 KB aligned (also multiple of 16 for AES-CTR)
+        const val BUFFER_SIZE = 64 * 1024                 // 64 KB socket read buffer
         const val MAX_CHUNK_RETRIES = 5
         const val BASE_BACKOFF_MS = 1000L
         private const val PROGRESS_INTERVAL_MS = 400L
+        private const val CHUNK_SPEED_WINDOW_NS = 150_000_000L
 
         /**
          * Computes exponential backoff (`1s, 2s, 4s, 8s, 16s`) for retry [attempt] (1-based),
@@ -92,34 +148,116 @@ class SegmentedDownloadEngine(
             }.getOrNull()
         }
 
+        internal fun alignDown(value: Long): Long =
+            (value / BLOCK_ALIGN_BYTES) * BLOCK_ALIGN_BYTES
+
+        internal fun alignUp(value: Long): Long =
+            ((value + BLOCK_ALIGN_BYTES - 1L) / BLOCK_ALIGN_BYTES) * BLOCK_ALIGN_BYTES
+
         /**
          * Creates initial byte-range segments aligned to [BLOCK_ALIGN_BYTES] for clean disk I/O
          * and AES-CTR block boundaries.
          */
-        fun createInitialChunks(totalBytes: Long, requestedThreads: Int): List<ChunkSegment> {
-            if (totalBytes <= 0L) return emptyList()
+        fun createInitialChunks(
+            totalBytes: Long,
+            requestedThreads: Int,
+            startOffset: Long = 0L,
+            startingId: Int = 0
+        ): List<ChunkSegment> {
+            val remaining = totalBytes - startOffset
+            if (remaining <= 0L) return emptyList()
             val threads = requestedThreads.coerceIn(1, 16)
-            if (threads == 1 || totalBytes < MIN_SPLIT_BYTES) {
-                return listOf(ChunkSegment(id = 0, startByte = 0L, endByte = totalBytes - 1L))
+            if (threads == 1 || remaining < MIN_SPLIT_BYTES) {
+                return listOf(ChunkSegment(id = startingId, startByte = startOffset, endByte = totalBytes - 1L))
             }
 
-            val rawChunkSize = totalBytes / threads
-            val alignedChunkSize = ((rawChunkSize / BLOCK_ALIGN_BYTES).coerceAtLeast(1L)) * BLOCK_ALIGN_BYTES
+            val rawChunkSize = remaining / threads
+            val alignedChunkSize = alignDown(rawChunkSize).coerceAtLeast(BLOCK_ALIGN_BYTES)
 
             val chunks = mutableListOf<ChunkSegment>()
-            var start = 0L
-            var id = 0
-            while (start < totalBytes && id < threads) {
-                val end = if (id == threads - 1) {
+            var start = startOffset
+            var idx = 0
+            while (start < totalBytes && idx < threads) {
+                val end = if (idx == threads - 1) {
                     totalBytes - 1L
                 } else {
                     (start + alignedChunkSize - 1L).coerceAtMost(totalBytes - 1L)
                 }
-                chunks += ChunkSegment(id = id, startByte = start, endByte = end)
+                chunks += ChunkSegment(id = startingId + idx, startByte = start, endByte = end)
                 start = end + 1L
-                id++
+                idx++
             }
             return chunks
+        }
+
+        /**
+         * Sizes chunks and selects initial thread concurrency from measured [bandwidthBytesPerSec].
+         * - Slow links (< 256 KB/s) use fewer threads (1..2) and compact 512 KB+ chunks.
+         * - Moderate links (256 KB/s .. 5 MB/s) scale threads (2..8) and 1-4 MB chunks.
+         * - High-speed links (>= 5 MB/s) use up to [maxThreads] and larger 4-16 MB chunks,
+         *   while ensuring at least [targetThreads] chunks are available when remaining bytes permit.
+         */
+        fun planChunksForBandwidth(
+            totalBytes: Long,
+            maxThreads: Int,
+            bandwidthBytesPerSec: Long,
+            startOffset: Long = 0L,
+            startingId: Int = 0
+        ): BandwidthChunkPlan {
+            val remaining = totalBytes - startOffset
+            if (remaining <= 0L) {
+                return BandwidthChunkPlan(targetThreads = 1, chunkSizeBytes = 0L, chunks = emptyList())
+            }
+            val clampedMax = maxThreads.coerceIn(1, 16)
+            if (clampedMax == 1 || remaining < MIN_SPLIT_BYTES) {
+                val chunks = createInitialChunks(totalBytes, 1, startOffset, startingId)
+                return BandwidthChunkPlan(targetThreads = 1, chunkSizeBytes = remaining, chunks = chunks)
+            }
+            if (bandwidthBytesPerSec <= 0L) {
+                val chunks = createInitialChunks(totalBytes, clampedMax, startOffset, startingId)
+                return BandwidthChunkPlan(
+                    targetThreads = chunks.size.coerceAtMost(clampedMax),
+                    chunkSizeBytes = chunks.firstOrNull()?.totalLength ?: remaining,
+                    chunks = chunks
+                )
+            }
+
+            val maxBySize = (remaining / MIN_SPLIT_BYTES).toInt().coerceAtLeast(1)
+            val recommendedByBw = when {
+                bandwidthBytesPerSec < 256L * 1024L -> 2
+                bandwidthBytesPerSec < 1024L * 1024L -> 4
+                bandwidthBytesPerSec < 5L * 1024L * 1024L -> 8
+                else -> clampedMax
+            }
+            val targetThreads = minOf(clampedMax, recommendedByBw, maxBySize).coerceAtLeast(1)
+
+            val idealForDuration = alignUp(bandwidthBytesPerSec * TARGET_CHUNK_DURATION_SEC)
+                .coerceIn(MIN_BANDWIDTH_CHUNK_BYTES, MAX_BANDWIDTH_CHUNK_BYTES)
+            val maxChunkToFillThreads = alignDown(remaining / targetThreads).coerceAtLeast(MIN_SPLIT_BYTES)
+            val minChunkForMaxCount = alignUp(remaining / MAX_PLANNED_CHUNKS).coerceAtLeast(MIN_BANDWIDTH_CHUNK_BYTES)
+            val chunkSize = minOf(idealForDuration, maxChunkToFillThreads)
+                .coerceAtLeast(minChunkForMaxCount)
+                .coerceAtMost(remaining)
+
+            val chunks = mutableListOf<ChunkSegment>()
+            var cursor = startOffset
+            var id = startingId
+            while (cursor < totalBytes) {
+                val remainingBytes = totalBytes - cursor
+                val end = if (remainingBytes <= chunkSize || remainingBytes - chunkSize < MIN_SPLIT_BYTES || chunks.size >= MAX_PLANNED_CHUNKS - 1) {
+                    totalBytes - 1L
+                } else {
+                    (cursor + chunkSize - 1L).coerceAtMost(totalBytes - 1L)
+                }
+                chunks += ChunkSegment(id = id++, startByte = cursor, endByte = end)
+                cursor = end + 1L
+            }
+
+            return BandwidthChunkPlan(
+                targetThreads = targetThreads.coerceAtMost(chunks.size.coerceAtLeast(1)),
+                chunkSizeBytes = chunkSize,
+                chunks = chunks
+            )
         }
 
         /**
@@ -127,31 +265,93 @@ class SegmentedDownloadEngine(
          * help finish it (work-stealing, eliminating the IDM "99% slow tail" problem).
          * Returns the newly created stolen [ChunkSegment], or null if no chunk is large enough.
          */
-        fun tryStealChunk(chunks: MutableList<ChunkSegment>): ChunkSegment? {
-            val victimIdx = chunks.indices
-                .filter { !chunks[it].isComplete && chunks[it].remainingBytes >= MIN_STEAL_BYTES }
-                .maxByOrNull { chunks[it].remainingBytes }
-                ?: return null
+        fun tryStealChunk(chunks: MutableList<ChunkSegment>): ChunkSegment? =
+            tryStealChunk(chunks, emptyMap())
 
+        /**
+         * Work-stealing variant that prioritizes faster large chunks when [chunkSpeedsBps] is known,
+         * while still stealing any single remaining slow-tail chunk with >= [MIN_STEAL_BYTES].
+         */
+        fun tryStealChunk(
+            chunks: MutableList<ChunkSegment>,
+            chunkSpeedsBps: Map<Int, Long>
+        ): ChunkSegment? {
+            val candidates = chunks.indices.filter {
+                !chunks[it].isComplete && chunks[it].remainingBytes >= MIN_STEAL_BYTES
+            }
+            if (candidates.isEmpty()) return null
+
+            val victimIdx = if (chunkSpeedsBps.isEmpty()) {
+                candidates.maxByOrNull { chunks[it].remainingBytes }
+            } else {
+                candidates.maxWithOrNull(
+                    compareBy<Int> { idx ->
+                        val c = chunks[idx]
+                        val speed = chunkSpeedsBps[c.id] ?: 0L
+                        // Prefer active fast segments with substantial remaining work
+                        if (c.active && speed > 0L) speed else 0L
+                    }.thenBy { chunks[it].remainingBytes }
+                )
+            } ?: return null
+
+            return splitChunkAtHalf(chunks, victimIdx, markNewActive = true)
+        }
+
+        /**
+         * Proactively splits the fastest active segment in [chunks] (with at least [minRemainingBytes]
+         * remaining) into an idle second-half [ChunkSegment] so a scaled-up worker can download it
+         * concurrently.
+         */
+        fun trySplitFastestSegment(
+            chunks: MutableList<ChunkSegment>,
+            chunkSpeedsBps: Map<Int, Long>,
+            minRemainingBytes: Long = MIN_FAST_SPLIT_BYTES,
+            excludedIds: Set<Int> = emptySet()
+        ): ChunkSegment? {
+            val activeFastCandidates = chunks.indices.filter {
+                val c = chunks[it]
+                !c.isComplete && c.active && c.id !in excludedIds && c.remainingBytes >= minRemainingBytes
+            }
+            val candidates = activeFastCandidates.ifEmpty {
+                chunks.indices.filter {
+                    val c = chunks[it]
+                    !c.isComplete && c.id !in excludedIds && c.remainingBytes >= minRemainingBytes
+                }
+            }
+            if (candidates.isEmpty()) return null
+
+            val victimIdx = candidates.maxWithOrNull(
+                compareBy<Int> { chunkSpeedsBps[chunks[it].id] ?: 0L }
+                    .thenBy { chunks[it].remainingBytes }
+            ) ?: return null
+
+            return splitChunkAtHalf(chunks, victimIdx, markNewActive = false)
+        }
+
+        private fun splitChunkAtHalf(
+            chunks: MutableList<ChunkSegment>,
+            victimIdx: Int,
+            markNewActive: Boolean
+        ): ChunkSegment? {
             val victim = chunks[victimIdx]
             val half = victim.remainingBytes / 2L
             val rawMid = victim.currentOffset + half
-            val alignedMid = ((rawMid + BLOCK_ALIGN_BYTES - 1L) / BLOCK_ALIGN_BYTES) * BLOCK_ALIGN_BYTES
+            val alignedMid = alignUp(rawMid)
             if (alignedMid <= victim.currentOffset || alignedMid > victim.endByte - 16L) {
                 return null
             }
 
             val newId = (chunks.maxOfOrNull { it.id } ?: 0) + 1
-            val stolen = ChunkSegment(
+            val created = ChunkSegment(
                 id = newId,
                 startByte = alignedMid,
                 endByte = victim.endByte,
                 currentOffset = alignedMid,
-                active = true
+                active = markNewActive
             )
             chunks[victimIdx] = victim.copy(endByte = alignedMid - 1L)
-            chunks.add(stolen)
-            return stolen
+            chunks.add(created)
+            return created
         }
     }
 
@@ -166,8 +366,11 @@ class SegmentedDownloadEngine(
         megaKeyHex: String? = null,
         megaNonceHex: String? = null,
         speedLimitKbPerSec: Int = 0,
+        initialBandwidthBps: Long = 0L,
+        httpClientOverride: OkHttpClient? = null,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) = coroutineScope {
+        val activeClient = httpClientOverride ?: httpClient
         outputFile.parentFile?.mkdirs()
 
         val megaKey = megaKeyHex?.hexToBytes()
@@ -175,6 +378,7 @@ class SegmentedDownloadEngine(
 
         if (!supportsRange || totalBytes <= 0L) {
             downloadSingleStream(
+                activeClient = activeClient,
                 directUrl = directUrl,
                 headers = headers,
                 outputFile = outputFile,
@@ -194,38 +398,131 @@ class SegmentedDownloadEngine(
             }
         }
 
-        val chunkList = (if (existingChunks.isNotEmpty() && existingChunks.sumOf { it.totalLength } == totalBytes) {
-            existingChunks.map { it.copy(active = false) }
-        } else {
-            createInitialChunks(totalBytes, threadCount)
-        }).toMutableList()
-
+        val maxWorkers = threadCount.coerceIn(1, 16)
         val chunkMutex = Mutex()
         val sessionBytes = AtomicLong(0L)
-        val effectiveWorkers = threadCount.coerceIn(1, 16)
-        val maxAllowedWorkers = AtomicInteger(effectiveWorkers)
-        val rateLimitHits = AtomicInteger(0)
+        val chunkSpeedsBps = ConcurrentHashMap<Int, Long>()
         val deferredChunkIds = mutableSetOf<Int>()
         val chunkErrors = mutableMapOf<Int, IOException>()
-        val perWorkerLimitBps = if (speedLimitKbPerSec > 0) {
-            (speedLimitKbPerSec * 1024L) / effectiveWorkers
-        } else {
-            0L
+        val parkedSignals = mutableListOf<CompletableDeferred<Unit>>()
+        val rateLimitHits = AtomicInteger(0)
+        val throttleCooldownUntilMs = AtomicLong(0L)
+
+        val knownBps = when {
+            initialBandwidthBps > 0L -> initialBandwidthBps
+            bandwidthEstimator.currentBps() > 0L -> bandwidthEstimator.currentBps()
+            else -> 0L
         }
 
-        val monitorJob: Job = launchProgressMonitor(
+        val chunkList = mutableListOf<ChunkSegment>()
+        var initialWorkerTarget = maxWorkers
+
+        val hasValidResume = existingChunks.isNotEmpty() && existingChunks.sumOf { it.totalLength } == totalBytes
+        if (hasValidResume) {
+            chunkList.addAll(existingChunks.map { it.copy(active = false) })
+            if (knownBps > 0L) {
+                val hintPlan = planChunksForBandwidth(totalBytes, maxWorkers, knownBps)
+                initialWorkerTarget = hintPlan.targetThreads.coerceIn(1, maxWorkers)
+            }
+        } else if (knownBps > 0L) {
+            val plan = planChunksForBandwidth(totalBytes, maxWorkers, knownBps)
+            chunkList.addAll(plan.chunks)
+            initialWorkerTarget = plan.targetThreads.coerceIn(1, maxWorkers)
+        } else if (totalBytes >= autoBandwidthProbeThresholdBytes && maxWorkers > 1) {
+            // Auto bandwidth detection: fetch the initial 512 KB chunk directly into offset 0 (zero waste),
+            // measure throughput, and size all remaining chunks + initial thread concurrency from it.
+            val probeEnd = (PROBE_CHUNK_BYTES - 1L).coerceAtMost(totalBytes - 1L)
+            val probeChunk = ChunkSegment(id = 0, startByte = 0L, endByte = probeEnd, active = true)
+            chunkList.add(probeChunk)
+            val targetConcurrencyPlaceholder = AtomicInteger(1)
+            val perWorkerLimitBps = if (speedLimitKbPerSec > 0) (speedLimitKbPerSec * 1024L) else 0L
+
+            val probeStartNs = System.nanoTime()
+            downloadChunkWithRetry(
+                activeClient = activeClient,
+                directUrl = directUrl,
+                headers = headers,
+                outputFile = outputFile,
+                assigned = probeChunk,
+                chunkMutex = chunkMutex,
+                chunkList = chunkList,
+                deferredChunkIds = deferredChunkIds,
+                chunkErrors = chunkErrors,
+                chunkSpeedsBps = chunkSpeedsBps,
+                targetConcurrency = targetConcurrencyPlaceholder,
+                rateLimitHits = rateLimitHits,
+                throttleCooldownUntilMs = throttleCooldownUntilMs,
+                sessionBytes = sessionBytes,
+                megaKey = megaKey,
+                megaNonce = megaNonce,
+                perWorkerLimitBps = perWorkerLimitBps,
+                onChunkStateChanged = { }
+            )
+            val probeElapsedNs = (System.nanoTime() - probeStartNs).coerceAtLeast(1L)
+            val probeBytes = chunkMutex.withLock {
+                chunkList[0] = chunkList[0].copy(active = false)
+                chunkList[0].downloadedBytes
+            }
+            val firstError = chunkMutex.withLock {
+                if (!chunkList[0].isComplete) chunkErrors[0] else null
+            }
+            if (firstError != null) {
+                throw firstError
+            }
+            val measuredBps = bandwidthEstimator.recordSample(probeBytes, probeElapsedNs)
+                .takeIf { it > 0L }
+                ?: ((probeBytes * 1_000_000_000L) / probeElapsedNs).coerceAtLeast(1L)
+
+            val remainingStart = probeEnd + 1L
+            if (remainingStart < totalBytes) {
+                val plan = planChunksForBandwidth(
+                    totalBytes = totalBytes,
+                    maxThreads = maxWorkers,
+                    bandwidthBytesPerSec = measuredBps,
+                    startOffset = remainingStart,
+                    startingId = 1
+                )
+                chunkList.addAll(plan.chunks)
+                initialWorkerTarget = if (rateLimitHits.get() >= 2) {
+                    1
+                } else {
+                    plan.targetThreads.coerceIn(1, maxWorkers)
+                }
+            }
+        } else {
+            chunkList.addAll(createInitialChunks(totalBytes, maxWorkers))
+        }
+
+        val targetConcurrency = AtomicInteger(initialWorkerTarget.coerceIn(1, maxWorkers))
+
+        fun wakeParkedWorkersLocked() {
+            if (parkedSignals.isNotEmpty()) {
+                val toWake = parkedSignals.toList()
+                parkedSignals.clear()
+                toWake.forEach { it.complete(Unit) }
+            }
+        }
+
+        val monitorJob: Job = launchDynamicMonitor(
             totalBytes = totalBytes,
+            maxWorkers = maxWorkers,
             chunkMutex = chunkMutex,
             chunkList = chunkList,
+            deferredChunkIds = deferredChunkIds,
+            chunkSpeedsBps = chunkSpeedsBps,
+            targetConcurrency = targetConcurrency,
+            throttleCooldownUntilMs = throttleCooldownUntilMs,
             sessionBytes = sessionBytes,
+            wakeParkedWorkersLocked = ::wakeParkedWorkersLocked,
             onProgress = onProgress
         )
 
         var emittedFinal = false
         try {
-            val workerJobs = (0 until effectiveWorkers).map { workerIdx ->
+            val workerJobs = (0 until maxWorkers).map { workerIdx ->
                 launch(Dispatchers.IO) {
                     runWorkerLoop(
+                        activeClient = activeClient,
                         workerIndex = workerIdx,
                         directUrl = directUrl,
                         headers = headers,
@@ -234,12 +531,16 @@ class SegmentedDownloadEngine(
                         chunkList = chunkList,
                         deferredChunkIds = deferredChunkIds,
                         chunkErrors = chunkErrors,
-                        maxAllowedWorkers = maxAllowedWorkers,
+                        chunkSpeedsBps = chunkSpeedsBps,
+                        parkedSignals = parkedSignals,
+                        targetConcurrency = targetConcurrency,
                         rateLimitHits = rateLimitHits,
+                        throttleCooldownUntilMs = throttleCooldownUntilMs,
                         sessionBytes = sessionBytes,
                         megaKey = megaKey,
                         megaNonce = megaNonce,
-                        perWorkerLimitBps = perWorkerLimitBps
+                        speedLimitKbPerSec = speedLimitKbPerSec,
+                        wakeParkedWorkersLocked = ::wakeParkedWorkersLocked
                     )
                 }
             }
@@ -249,9 +550,10 @@ class SegmentedDownloadEngine(
             val hasDeferred = chunkMutex.withLock { deferredChunkIds.isNotEmpty() }
             if (hasDeferred) {
                 chunkMutex.withLock { deferredChunkIds.clear() }
-                maxAllowedWorkers.set(1)
+                targetConcurrency.set(1)
                 withContext(Dispatchers.IO) {
                     runWorkerLoop(
+                        activeClient = activeClient,
                         workerIndex = 0,
                         directUrl = directUrl,
                         headers = headers,
@@ -260,12 +562,16 @@ class SegmentedDownloadEngine(
                         chunkList = chunkList,
                         deferredChunkIds = deferredChunkIds,
                         chunkErrors = chunkErrors,
-                        maxAllowedWorkers = maxAllowedWorkers,
+                        chunkSpeedsBps = chunkSpeedsBps,
+                        parkedSignals = parkedSignals,
+                        targetConcurrency = targetConcurrency,
                         rateLimitHits = rateLimitHits,
+                        throttleCooldownUntilMs = throttleCooldownUntilMs,
                         sessionBytes = sessionBytes,
                         megaKey = megaKey,
                         megaNonce = megaNonce,
-                        perWorkerLimitBps = perWorkerLimitBps
+                        speedLimitKbPerSec = speedLimitKbPerSec,
+                        wakeParkedWorkersLocked = ::wakeParkedWorkersLocked
                     )
                 }
             }
@@ -296,8 +602,9 @@ class SegmentedDownloadEngine(
             }
         } finally {
             monitorJob.cancel()
-            if (!emittedFinal) {
-                withContext(NonCancellable) {
+            withContext(NonCancellable) {
+                chunkMutex.withLock { wakeParkedWorkersLocked() }
+                if (!emittedFinal) {
                     val snapshot = chunkMutex.withLock {
                         val downloaded = chunkList.sumOf { it.downloadedBytes }
                         DownloadProgressSnapshot(
@@ -314,6 +621,7 @@ class SegmentedDownloadEngine(
     }
 
     private suspend fun runWorkerLoop(
+        activeClient: OkHttpClient,
         workerIndex: Int,
         directUrl: String,
         headers: Map<String, String>,
@@ -322,56 +630,90 @@ class SegmentedDownloadEngine(
         chunkList: MutableList<ChunkSegment>,
         deferredChunkIds: MutableSet<Int>,
         chunkErrors: MutableMap<Int, IOException>,
-        maxAllowedWorkers: AtomicInteger,
+        chunkSpeedsBps: ConcurrentHashMap<Int, Long>,
+        parkedSignals: MutableList<CompletableDeferred<Unit>>,
+        targetConcurrency: AtomicInteger,
         rateLimitHits: AtomicInteger,
+        throttleCooldownUntilMs: AtomicLong,
         sessionBytes: AtomicLong,
         megaKey: ByteArray?,
         megaNonce: ByteArray?,
-        perWorkerLimitBps: Long
+        speedLimitKbPerSec: Int,
+        wakeParkedWorkersLocked: () -> Unit
     ) {
         while (true) {
-            // Respect dynamic concurrency reduction triggered by repeated HTTP 429s
-            if (workerIndex >= maxAllowedWorkers.get()) {
-                return
+            currentCoroutineContext().ensureActive()
+            var waitSignal: CompletableDeferred<Unit>? = null
+
+            val assigned: ChunkSegment? = chunkMutex.withLock {
+                val allDoneOrDeferred = chunkList.all { it.isComplete || it.id in deferredChunkIds }
+                if (allDoneOrDeferred) {
+                    null
+                } else if (workerIndex >= targetConcurrency.get()) {
+                    waitSignal = CompletableDeferred<Unit>().also { parkedSignals.add(it) }
+                    null
+                } else {
+                    val idleIndex = chunkList.indexOfFirst {
+                        !it.isComplete && !it.active && it.id !in deferredChunkIds
+                    }
+                    if (idleIndex >= 0) {
+                        val c = chunkList[idleIndex].copy(active = true)
+                        chunkList[idleIndex] = c
+                        c
+                    } else {
+                        tryStealChunk(chunkList, chunkSpeedsBps) ?: run {
+                            waitSignal = CompletableDeferred<Unit>().also { parkedSignals.add(it) }
+                            null
+                        }
+                    }
+                }
             }
 
-            val assigned = chunkMutex.withLock {
-                val idleIndex = chunkList.indexOfFirst {
-                    !it.isComplete && !it.active && it.id !in deferredChunkIds
-                }
-                if (idleIndex >= 0) {
-                    val c = chunkList[idleIndex].copy(active = true)
-                    chunkList[idleIndex] = c
-                    c
-                } else {
-                    tryStealChunk(chunkList)
-                }
-            } ?: break
+            if (waitSignal != null) {
+                waitSignal!!.await()
+                continue
+            }
+            val chunk = assigned ?: break
+
+            val perWorkerLimitBps = if (speedLimitKbPerSec > 0) {
+                val activeCap = targetConcurrency.get().coerceAtLeast(1)
+                (speedLimitKbPerSec * 1024L) / activeCap
+            } else {
+                0L
+            }
 
             try {
                 downloadChunkWithRetry(
+                    activeClient = activeClient,
                     directUrl = directUrl,
                     headers = headers,
                     outputFile = outputFile,
-                    assigned = assigned,
+                    assigned = chunk,
                     chunkMutex = chunkMutex,
                     chunkList = chunkList,
                     deferredChunkIds = deferredChunkIds,
                     chunkErrors = chunkErrors,
-                    maxAllowedWorkers = maxAllowedWorkers,
+                    chunkSpeedsBps = chunkSpeedsBps,
+                    targetConcurrency = targetConcurrency,
                     rateLimitHits = rateLimitHits,
+                    throttleCooldownUntilMs = throttleCooldownUntilMs,
                     sessionBytes = sessionBytes,
                     megaKey = megaKey,
                     megaNonce = megaNonce,
-                    perWorkerLimitBps = perWorkerLimitBps
+                    perWorkerLimitBps = perWorkerLimitBps,
+                    onChunkStateChanged = {
+                        chunkMutex.withLock { wakeParkedWorkersLocked() }
+                    }
                 )
             } finally {
                 withContext(NonCancellable) {
+                    chunkSpeedsBps.remove(chunk.id)
                     chunkMutex.withLock {
-                        val idx = chunkList.indexOfFirst { it.id == assigned.id }
+                        val idx = chunkList.indexOfFirst { it.id == chunk.id }
                         if (idx >= 0) {
                             chunkList[idx] = chunkList[idx].copy(active = false)
                         }
+                        wakeParkedWorkersLocked()
                     }
                 }
             }
@@ -379,6 +721,7 @@ class SegmentedDownloadEngine(
     }
 
     private suspend fun downloadChunkWithRetry(
+        activeClient: OkHttpClient,
         directUrl: String,
         headers: Map<String, String>,
         outputFile: File,
@@ -387,12 +730,15 @@ class SegmentedDownloadEngine(
         chunkList: MutableList<ChunkSegment>,
         deferredChunkIds: MutableSet<Int>,
         chunkErrors: MutableMap<Int, IOException>,
-        maxAllowedWorkers: AtomicInteger,
+        chunkSpeedsBps: ConcurrentHashMap<Int, Long>,
+        targetConcurrency: AtomicInteger,
         rateLimitHits: AtomicInteger,
+        throttleCooldownUntilMs: AtomicLong,
         sessionBytes: AtomicLong,
         megaKey: ByteArray?,
         megaNonce: ByteArray?,
-        perWorkerLimitBps: Long
+        perWorkerLimitBps: Long,
+        onChunkStateChanged: suspend () -> Unit
     ) {
         var attempt = 0
         while (true) {
@@ -405,12 +751,14 @@ class SegmentedDownloadEngine(
                     return
                 }
                 downloadChunk(
+                    activeClient = activeClient,
                     directUrl = directUrl,
                     headers = headers,
                     outputFile = outputFile,
                     initialChunk = currentState,
                     chunkMutex = chunkMutex,
                     chunkList = chunkList,
+                    chunkSpeedsBps = chunkSpeedsBps,
                     sessionBytes = sessionBytes,
                     megaKey = megaKey,
                     megaNonce = megaNonce,
@@ -422,10 +770,11 @@ class SegmentedDownloadEngine(
                 throw ce
             } catch (ioe: IOException) {
                 val isNonRetryableHttp = ioe is ChunkHttpException && !ioe.isRetryable
-                if (ioe is ChunkHttpException && ioe.isRateLimited) {
+                if (ioe is ChunkHttpException && ioe.isThrottled) {
+                    throttleCooldownUntilMs.set(System.currentTimeMillis() + THROTTLE_COOLDOWN_MS)
                     val hits = rateLimitHits.incrementAndGet()
-                    if (hits >= 2) {
-                        maxAllowedWorkers.updateAndGet { cur ->
+                    if (hits >= 2 || ioe.statusCode != 429) {
+                        targetConcurrency.updateAndGet { cur ->
                             if (cur > 1) (cur / 2).coerceAtLeast(1) else 1
                         }
                     }
@@ -438,6 +787,7 @@ class SegmentedDownloadEngine(
                         deferredChunkIds.add(assigned.id)
                         chunkErrors[assigned.id] = ioe
                     }
+                    onChunkStateChanged()
                     return
                 }
 
@@ -449,12 +799,14 @@ class SegmentedDownloadEngine(
     }
 
     private suspend fun downloadChunk(
+        activeClient: OkHttpClient,
         directUrl: String,
         headers: Map<String, String>,
         outputFile: File,
         initialChunk: ChunkSegment,
         chunkMutex: Mutex,
         chunkList: MutableList<ChunkSegment>,
+        chunkSpeedsBps: ConcurrentHashMap<Int, Long>,
         sessionBytes: AtomicLong,
         megaKey: ByteArray?,
         megaNonce: ByteArray?,
@@ -468,7 +820,7 @@ class SegmentedDownloadEngine(
             .get()
             .build()
 
-        val call = httpClient.newCall(req)
+        val call = activeClient.newCall(req)
         val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause != null) call.cancel()
         }
@@ -492,8 +844,10 @@ class SegmentedDownloadEngine(
                     ?: throw IOException("Empty body on chunk ${initialChunk.id}")
 
                 val buffer = ByteArray(BUFFER_SIZE)
-                var windowStartNs = System.nanoTime()
-                var windowBytes = 0L
+                var limitWindowStartNs = System.nanoTime()
+                var limitWindowBytes = 0L
+                var speedWindowStartNs = System.nanoTime()
+                var speedWindowBytes = 0L
 
                 RandomAccessFile(outputFile, "rw").use { raf ->
                     raf.seek(cursor)
@@ -509,10 +863,18 @@ class SegmentedDownloadEngine(
                         val read = stream.read(buffer, 0, toRead)
                         if (read == -1) break
 
-                        decryptor?.decryptInPlace(buffer, read)
-                        raf.write(buffer, 0, read)
-                        cursor += read
-                        sessionBytes.addAndGet(read.toLong())
+                        // Guard against concurrent split shrinking endByte while stream.read was blocked
+                        val writeCount = chunkMutex.withLock {
+                            val latestEnd = chunkList.firstOrNull { it.id == initialChunk.id }?.endByte ?: initialChunk.endByte
+                            val maxWritable = (latestEnd - cursor + 1L).coerceAtLeast(0L)
+                            minOf(read.toLong(), maxWritable).toInt()
+                        }
+                        if (writeCount <= 0) break
+
+                        decryptor?.decryptInPlace(buffer, writeCount)
+                        raf.write(buffer, 0, writeCount)
+                        cursor += writeCount
+                        sessionBytes.addAndGet(writeCount.toLong())
 
                         chunkMutex.withLock {
                             val idx = chunkList.indexOfFirst { it.id == initialChunk.id }
@@ -521,16 +883,28 @@ class SegmentedDownloadEngine(
                             }
                         }
 
+                        speedWindowBytes += writeCount
+                        val nowNs = System.nanoTime()
+                        val speedElapsedNs = nowNs - speedWindowStartNs
+                        if (speedElapsedNs >= CHUNK_SPEED_WINDOW_NS) {
+                            val instantBps = (speedWindowBytes * 1_000_000_000L) / speedElapsedNs.coerceAtLeast(1L)
+                            val prev = chunkSpeedsBps[initialChunk.id]
+                            val smoothed = if (prev == null || prev <= 0L) instantBps else (prev * 6 + instantBps * 4) / 10
+                            chunkSpeedsBps[initialChunk.id] = smoothed
+                            speedWindowStartNs = nowNs
+                            speedWindowBytes = 0L
+                        }
+
                         if (perWorkerLimitBps > 0L) {
-                            windowBytes += read
-                            val elapsedMs = (System.nanoTime() - windowStartNs) / 1_000_000L
-                            val expectedMs = (windowBytes * 1000L) / perWorkerLimitBps
+                            limitWindowBytes += writeCount
+                            val elapsedMs = (System.nanoTime() - limitWindowStartNs) / 1_000_000L
+                            val expectedMs = (limitWindowBytes * 1000L) / perWorkerLimitBps
                             if (expectedMs > elapsedMs) {
                                 delay(expectedMs - elapsedMs)
                             }
                             if (elapsedMs > 1000L) {
-                                windowStartNs = System.nanoTime()
-                                windowBytes = 0L
+                                limitWindowStartNs = System.nanoTime()
+                                limitWindowBytes = 0L
                             }
                         }
                     }
@@ -555,6 +929,7 @@ class SegmentedDownloadEngine(
     }
 
     private suspend fun downloadSingleStream(
+        activeClient: OkHttpClient,
         directUrl: String,
         headers: Map<String, String>,
         outputFile: File,
@@ -568,6 +943,7 @@ class SegmentedDownloadEngine(
         while (true) {
             try {
                 executeSingleStreamAttempt(
+                    activeClient = activeClient,
                     directUrl = directUrl,
                     headers = headers,
                     outputFile = outputFile,
@@ -591,6 +967,7 @@ class SegmentedDownloadEngine(
     }
 
     private suspend fun executeSingleStreamAttempt(
+        activeClient: OkHttpClient,
         directUrl: String,
         headers: Map<String, String>,
         outputFile: File,
@@ -606,7 +983,7 @@ class SegmentedDownloadEngine(
             .get()
             .build()
 
-        val call = httpClient.newCall(req)
+        val call = activeClient.newCall(req)
         val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause != null) call.cancel()
         }
@@ -654,6 +1031,7 @@ class SegmentedDownloadEngine(
                         val elapsed = now - lastTickMs
                         if (elapsed >= PROGRESS_INTERVAL_MS) {
                             val speed = (bytesSinceTick * 1000L) / elapsed.coerceAtLeast(1L)
+                            bandwidthEstimator.recordSample(bytesSinceTick, elapsed * 1_000_000L)
                             val chunk = if (total > 0L) {
                                 listOf(ChunkSegment(0, 0L, total - 1L, downloaded, active = true))
                             } else {
@@ -698,15 +1076,24 @@ class SegmentedDownloadEngine(
         }
     }
 
-    private fun CoroutineScope.launchProgressMonitor(
+    private fun CoroutineScope.launchDynamicMonitor(
         totalBytes: Long,
+        maxWorkers: Int,
         chunkMutex: Mutex,
         chunkList: MutableList<ChunkSegment>,
+        deferredChunkIds: Set<Int>,
+        chunkSpeedsBps: ConcurrentHashMap<Int, Long>,
+        targetConcurrency: AtomicInteger,
+        throttleCooldownUntilMs: AtomicLong,
         sessionBytes: AtomicLong,
+        wakeParkedWorkersLocked: () -> Unit,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ): Job = launch(Dispatchers.Default) {
         var lastSessionBytes = 0L
         var lastTimeMs = System.currentTimeMillis()
+        var preScaleSpeedBps = 0L
+        var preScaleWorkers = targetConcurrency.get()
+        var degradationTicks = 0
 
         while (isActive) {
             delay(PROGRESS_INTERVAL_MS)
@@ -717,6 +1104,47 @@ class SegmentedDownloadEngine(
             val speed = (deltaBytes * 1000L) / deltaMs
             lastSessionBytes = currentSessionBytes
             lastTimeMs = now
+
+            if (deltaBytes > 0L) {
+                bandwidthEstimator.recordSample(deltaBytes, deltaMs * 1_000_000L)
+            }
+
+            val currentWorkers = targetConcurrency.get()
+            if (now >= throttleCooldownUntilMs.get() && speed > 0L) {
+                if (currentWorkers > preScaleWorkers && preScaleSpeedBps > 0L && speed < (preScaleSpeedBps * 70L) / 100L) {
+                    // Server/network degraded after adding threads -> scale back down
+                    degradationTicks++
+                    if (degradationTicks >= 2) {
+                        targetConcurrency.updateAndGet { cur -> (cur - 1).coerceAtLeast(1) }
+                        throttleCooldownUntilMs.set(now + THROTTLE_COOLDOWN_MS)
+                        preScaleSpeedBps = 0L
+                        degradationTicks = 0
+                    }
+                } else {
+                    degradationTicks = 0
+                    if (currentWorkers < maxWorkers) {
+                        var scaledUp = false
+                        chunkMutex.withLock {
+                            val hasIdleChunk = chunkList.any { !it.isComplete && !it.active && it.id !in deferredChunkIds }
+                            val splitChunk = if (!hasIdleChunk) {
+                                trySplitFastestSegment(chunkList, chunkSpeedsBps, excludedIds = deferredChunkIds)
+                            } else {
+                                null
+                            }
+                            if (hasIdleChunk || splitChunk != null) {
+                                preScaleSpeedBps = speed
+                                preScaleWorkers = currentWorkers
+                                targetConcurrency.updateAndGet { cur -> (cur + 1).coerceAtMost(maxWorkers) }
+                                wakeParkedWorkersLocked()
+                                scaledUp = true
+                            }
+                        }
+                        if (scaledUp) {
+                            preScaleSpeedBps = speed
+                        }
+                    }
+                }
+            }
 
             val snapshot = chunkMutex.withLock {
                 val totalDownloaded = chunkList.sumOf { it.downloadedBytes }

@@ -419,15 +419,17 @@ class HlsDashDownloader(
         threadCount: Int,
         isLiveRecording: Boolean = false,
         liveDurationLimitSec: Long = 0L,
+        httpClientOverride: OkHttpClient? = null,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val playlistText = fetchText(playlistUrl, headers)
+        val activeClient = httpClientOverride ?: httpClient
+        val playlistText = fetchText(activeClient, playlistUrl, headers)
         val targetMediaUrl = if (HlsParser.isMasterPlaylist(playlistText)) {
             HlsParser.parseMasterPlaylist(playlistUrl, playlistText).firstOrNull()?.url ?: playlistUrl
         } else {
             playlistUrl
         }
-        val mediaText = if (targetMediaUrl == playlistUrl) playlistText else fetchText(targetMediaUrl, headers)
+        val mediaText = if (targetMediaUrl == playlistUrl) playlistText else fetchText(activeClient, targetMediaUrl, headers)
         val playlist = HlsParser.parseMediaPlaylist(targetMediaUrl, mediaText)
         if (isLiveRecording || playlist.isLive) {
             recordLiveHls(
@@ -435,6 +437,7 @@ class HlsDashDownloader(
                 headers = headers,
                 outputFile = outputFile,
                 durationLimitSec = liveDurationLimitSec,
+                httpClientOverride = activeClient,
                 onProgress = onProgress
             )
             return@withContext
@@ -448,7 +451,7 @@ class HlsDashDownloader(
             val keyCache = mutableMapOf<String, ByteArray>()
             val initFile = playlist.initSegmentUrl?.let { initUrl ->
                 val f = File(tempDir, "init.mp4")
-                downloadBytesToFile(initUrl, headers, f, null, null)
+                downloadBytesToFile(activeClient, initUrl, headers, f, null, null)
                 f
             }
 
@@ -469,11 +472,11 @@ class HlsDashDownloader(
                             val seg = playlist.segments[idx]
                             val keyBytes = seg.keyUri?.let { uri ->
                                 keyMutex.withLock {
-                                    keyCache.getOrPut(uri) { fetchBytes(uri, headers) }
+                                    keyCache.getOrPut(uri) { fetchBytes(activeClient, uri, headers) }
                                 }
                             }
                             val ivBytes = if (keyBytes != null) buildHlsIv(seg.keyIvHex, seg.index) else null
-                            downloadBytesToFile(seg.url, headers, segFiles[idx], keyBytes, ivBytes)
+                            downloadBytesToFile(activeClient, seg.url, headers, segFiles[idx], keyBytes, ivBytes)
                             val done = completedCount.incrementAndGet()
                             val bytes = totalBytesDownloaded.addAndGet(segFiles[idx].length())
                             val estTotal = if (done > 0) (bytes * playlist.segments.size) / done else -1L
@@ -534,8 +537,10 @@ class HlsDashDownloader(
         outputFile: File,
         durationLimitSec: Long = 0L,
         pollIntervalMsOverride: Long? = null,
+        httpClientOverride: OkHttpClient? = null,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) = withContext(Dispatchers.IO) {
+        val activeClient = httpClientOverride ?: httpClient
         outputFile.parentFile?.mkdirs()
         val seenSegmentUrls = LinkedHashSet<String>()
         val keyCache = mutableMapOf<String, ByteArray>()
@@ -548,11 +553,11 @@ class HlsDashDownloader(
         FileOutputStream(outputFile, true).use { out ->
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val playlistText = fetchText(mediaPlaylistUrl, headers)
+                val playlistText = fetchText(activeClient, mediaPlaylistUrl, headers)
                 val playlist = HlsParser.parseMediaPlaylist(mediaPlaylistUrl, playlistText)
 
                 if (!initWritten && !playlist.initSegmentUrl.isNullOrBlank()) {
-                    val initBytes = fetchBytes(playlist.initSegmentUrl, headers)
+                    val initBytes = fetchBytes(activeClient, playlist.initSegmentUrl, headers)
                     out.write(initBytes)
                     totalBytesWritten += initBytes.size
                     initWritten = true
@@ -568,10 +573,10 @@ class HlsDashDownloader(
                     }
 
                     val keyBytes = seg.keyUri?.let { uri ->
-                        keyCache.getOrPut(uri) { fetchBytes(uri, headers) }
+                        keyCache.getOrPut(uri) { fetchBytes(activeClient, uri, headers) }
                     }
                     val ivBytes = if (keyBytes != null) buildHlsIv(seg.keyIvHex, seg.index) else null
-                    val raw = fetchBytes(seg.url, headers)
+                    val raw = fetchBytes(activeClient, seg.url, headers)
                     val data = if (keyBytes != null && ivBytes != null) {
                         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
                         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(ivBytes))
@@ -635,21 +640,23 @@ class HlsDashDownloader(
         selectedVideoId: String?,
         selectedAudioId: String?,
         speedLimitKbPerSec: Int,
+        httpClientOverride: OkHttpClient? = null,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val mpdText = fetchText(mpdUrl, headers)
+        val activeClient = httpClientOverride ?: httpClient
+        val mpdText = fetchText(activeClient, mpdUrl, headers)
         val plan = DashParser.buildTrackPlans(mpdUrl, mpdText, selectedVideoId, selectedAudioId)
         val videoTrack = plan.video ?: throw IOException("No downloadable video track found in DASH MPD")
 
         val tempDir = File(outputFile.parentFile, ".dash_${outputFile.nameWithoutExtension}_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             val videoOut = if (plan.audio == null) outputFile else File(tempDir, "video_track.mp4")
-            downloadDashTrack(videoTrack, headers, videoOut, threadCount, speedLimitKbPerSec, onProgress)
+            downloadDashTrack(activeClient, videoTrack, headers, videoOut, threadCount, speedLimitKbPerSec, onProgress)
 
             val audioTrack = plan.audio
             if (audioTrack != null) {
                 val audioOut = File(tempDir, "audio_track.m4a")
-                downloadDashTrack(audioTrack, headers, audioOut, threadCount, speedLimitKbPerSec) {}
+                downloadDashTrack(activeClient, audioTrack, headers, audioOut, threadCount, speedLimitKbPerSec) {}
                 val session = FFmpegKit.executeWithArguments(
                     arrayOf(
                         "-y",
@@ -679,6 +686,7 @@ class HlsDashDownloader(
     }
 
     private suspend fun downloadDashTrack(
+        activeClient: OkHttpClient,
         track: DashTrackPlan,
         headers: Map<String, String>,
         targetFile: File,
@@ -695,7 +703,7 @@ class HlsDashDownloader(
             }.build()
             var totalBytes = -1L
             var supportsRange = false
-            httpClient.newCall(probeReq).execute().use { resp ->
+            activeClient.newCall(probeReq).execute().use { resp ->
                 if (resp.code == 206) {
                     supportsRange = true
                     totalBytes = resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
@@ -712,6 +720,7 @@ class HlsDashDownloader(
                 threadCount = threadCount,
                 existingChunks = emptyList(),
                 speedLimitKbPerSec = speedLimitKbPerSec,
+                httpClientOverride = activeClient,
                 onProgress = onProgress
             )
             return
@@ -720,7 +729,7 @@ class HlsDashDownloader(
         val tempDir = File(targetFile.parentFile, ".segs_${System.nanoTime()}").apply { mkdirs() }
         try {
             val initFile = track.initUrl?.let { initUrl ->
-                File(tempDir, "init.mp4").also { downloadBytesToFile(initUrl, headers, it, null, null) }
+                File(tempDir, "init.mp4").also { downloadBytesToFile(activeClient, initUrl, headers, it, null, null) }
             }
             val segFiles = Array(track.segmentUrls.size) { idx -> File(tempDir, "seg_%06d.m4s".format(idx)) }
             val nextIdx = AtomicInteger(0)
@@ -735,7 +744,7 @@ class HlsDashDownloader(
                             currentCoroutineContext().ensureActive()
                             val idx = nextIdx.getAndIncrement()
                             if (idx >= track.segmentUrls.size) break
-                            downloadBytesToFile(track.segmentUrls[idx], headers, segFiles[idx], null, null)
+                            downloadBytesToFile(activeClient, track.segmentUrls[idx], headers, segFiles[idx], null, null)
                             val done = doneCount.incrementAndGet()
                             val bytes = totalBytes.addAndGet(segFiles[idx].length())
                             val est = if (done > 0) (bytes * track.segmentUrls.size) / done else -1L
@@ -763,23 +772,24 @@ class HlsDashDownloader(
         }
     }
 
-    private fun fetchText(url: String, headers: Map<String, String>): String {
+    private fun fetchText(activeClient: OkHttpClient, url: String, headers: Map<String, String>): String {
         val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
-        return httpClient.newCall(req).execute().use { resp ->
+        return activeClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} fetching manifest")
             resp.body?.string() ?: throw IOException("Empty manifest response")
         }
     }
 
-    private fun fetchBytes(url: String, headers: Map<String, String>): ByteArray {
+    private fun fetchBytes(activeClient: OkHttpClient, url: String, headers: Map<String, String>): ByteArray {
         val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
-        return httpClient.newCall(req).execute().use { resp ->
+        return activeClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} fetching encryption key")
             resp.body?.bytes() ?: throw IOException("Empty encryption key")
         }
     }
 
     private fun downloadBytesToFile(
+        activeClient: OkHttpClient,
         url: String,
         headers: Map<String, String>,
         outFile: File,
@@ -787,7 +797,7 @@ class HlsDashDownloader(
         aesIv: ByteArray?
     ) {
         val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
-        val raw = httpClient.newCall(req).execute().use { resp ->
+        val raw = activeClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("HTTP ${resp.code} downloading segment")
             resp.body?.bytes() ?: throw IOException("Empty segment body")
         }

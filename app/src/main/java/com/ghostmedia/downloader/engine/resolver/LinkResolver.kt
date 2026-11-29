@@ -1,6 +1,7 @@
 package com.ghostmedia.downloader.engine.resolver
 
 import com.ghostmedia.downloader.data.model.DownloadCategory
+import com.ghostmedia.downloader.data.model.ProxyConfig
 import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.data.settings.AppSettings
@@ -59,24 +60,31 @@ class LinkResolver(
         password: String? = null,
         customHeaders: Map<String, String> = emptyMap(),
         userAgent: String = AppSettings.DEFAULT_USER_AGENT,
-        includePlaylist: Boolean = false
+        includePlaylist: Boolean = false,
+        httpClientOverride: OkHttpClient? = null,
+        proxyConfig: ProxyConfig? = null
     ): List<ResolvedMedia> = withContext(Dispatchers.IO) {
+        val activeClient = httpClientOverride ?: httpClient
         val trimmed = url.trim()
         when (detectSourceType(trimmed)) {
-            SourceType.MEGA -> listOf(resolveMega(trimmed, userAgent))
-            SourceType.GOFILE -> resolveGoFile(trimmed, password, userAgent)
-            SourceType.FTP -> listOf(resolveFtp(trimmed))
-            SourceType.HLS -> listOf(resolveHls(trimmed, customHeaders, userAgent))
-            SourceType.DASH -> listOf(resolveDash(trimmed, customHeaders, userAgent))
+            SourceType.MEGA -> listOf(resolveMega(trimmed, userAgent, activeClient))
+            SourceType.GOFILE -> resolveGoFile(trimmed, password, userAgent, activeClient)
+            SourceType.FTP -> listOf(resolveFtp(trimmed, proxyConfig))
+            SourceType.HLS -> listOf(resolveHls(trimmed, customHeaders, userAgent, activeClient))
+            SourceType.DASH -> listOf(resolveDash(trimmed, customHeaders, userAgent, activeClient))
             SourceType.YTDLP -> {
                 val engine = ytDlpEngine ?: throw LinkResolutionException(
                     FailureCategory.RESOLVER_FAILED,
                     "yt-dlp",
                     "yt-dlp extractor is not configured"
                 )
-                engine.inspect(trimmed, includePlaylist = includePlaylist)
+                engine.inspect(
+                    url = trimmed,
+                    includePlaylist = includePlaylist,
+                    proxyUrl = proxyConfig?.toProxyUrl()
+                )
             }
-            SourceType.DIRECT -> listOf(resolveDirect(trimmed, customHeaders, userAgent))
+            SourceType.DIRECT -> listOf(resolveDirect(trimmed, customHeaders, userAgent, activeClient))
         }
     }
 
@@ -108,9 +116,9 @@ class LinkResolver(
             lower.contains("b23.tv/")
     }
 
-    private suspend fun resolveFtp(url: String): ResolvedMedia {
+    private suspend fun resolveFtp(url: String, proxyConfig: ProxyConfig? = null): ResolvedMedia {
         val target = FtpDownloadEngine.parseFtpUrl(url)
-        val size = runCatching { ftpEngine.probeSize(url) }.getOrDefault(-1L)
+        val size = runCatching { ftpEngine.probeSize(url, proxyConfig) }.getOrDefault(-1L)
         return ResolvedMedia(
             originalUrl = url,
             directUrl = url,
@@ -126,14 +134,15 @@ class LinkResolver(
     private fun resolveHls(
         url: String,
         customHeaders: Map<String, String>,
-        userAgent: String
+        userAgent: String,
+        activeClient: OkHttpClient = httpClient
     ): ResolvedMedia {
         val headers = buildMap {
             put("User-Agent", userAgent)
             putAll(customHeaders)
         }
         val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
-        val text = httpClient.newCall(req).execute().use { resp ->
+        val text = activeClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw ChunkHttpException(resp.code, SegmentedDownloadEngine.parseRetryAfterMs(resp.header("Retry-After")), "HTTP ${resp.code} fetching HLS playlist")
             }
@@ -149,7 +158,7 @@ class LinkResolver(
             text
         } else {
             val mReq = Request.Builder().url(firstMediaUrl).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
-            httpClient.newCall(mReq).execute().use { it.body?.string().orEmpty() }
+            activeClient.newCall(mReq).execute().use { it.body?.string().orEmpty() }
         }
         val isLive = mediaText.isNotBlank() && HlsParser.parseMediaPlaylist(firstMediaUrl, mediaText).isLive
         val baseName = extractFileName(null, url, "video/mp4")
@@ -173,14 +182,15 @@ class LinkResolver(
     private fun resolveDash(
         url: String,
         customHeaders: Map<String, String>,
-        userAgent: String
+        userAgent: String,
+        activeClient: OkHttpClient = httpClient
     ): ResolvedMedia {
         val headers = buildMap {
             put("User-Agent", userAgent)
             putAll(customHeaders)
         }
         val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
-        val xmlText = httpClient.newCall(req).execute().use { resp ->
+        val xmlText = activeClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw ChunkHttpException(resp.code, SegmentedDownloadEngine.parseRetryAfterMs(resp.header("Retry-After")), "HTTP ${resp.code} fetching DASH MPD")
             }
@@ -208,7 +218,11 @@ class LinkResolver(
      * - https://mega.nz/file/<id>#<key>
      * - https://mega.nz/#!<id>!<key>
      */
-    internal fun resolveMega(url: String, userAgent: String): ResolvedMedia {
+    internal fun resolveMega(
+        url: String,
+        userAgent: String,
+        activeClient: OkHttpClient = httpClient
+    ): ResolvedMedia {
         val parsed = parseMegaUrl(url)
             ?: throw LinkResolutionException(
                 FailureCategory.RESOLVER_FAILED,
@@ -231,7 +245,7 @@ class LinkResolver(
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
 
-        val bodyText = httpClient.newCall(request).execute().use { resp ->
+        val bodyText = activeClient.newCall(request).execute().use { resp ->
             if (resp.code == 429) {
                 throw LinkResolutionException(FailureCategory.RATE_LIMITED, "Mega", "Mega API rate-limited (HTTP 429)")
             }
@@ -314,7 +328,8 @@ class LinkResolver(
     internal fun resolveGoFile(
         url: String,
         password: String?,
-        userAgent: String
+        userAgent: String,
+        activeClient: OkHttpClient = httpClient
     ): List<ResolvedMedia> {
         val contentId = extractGoFileContentId(url)
             ?: throw LinkResolutionException(
@@ -323,7 +338,7 @@ class LinkResolver(
                 "Could not extract GoFile content ID from URL"
             )
 
-        val token = createGoFileGuestToken(userAgent)
+        val token = createGoFileGuestToken(userAgent, activeClient)
 
         val apiUrl = buildString {
             append("https://api.gofile.io/contents/")
@@ -342,7 +357,7 @@ class LinkResolver(
             .get()
             .build()
 
-        val bodyText = httpClient.newCall(request).execute().use { resp ->
+        val bodyText = activeClient.newCall(request).execute().use { resp ->
             when (resp.code) {
                 404 -> throw LinkResolutionException(FailureCategory.FILE_NOT_FOUND, "GoFile", "GoFile link not found (HTTP 404)")
                 429 -> throw LinkResolutionException(FailureCategory.RATE_LIMITED, "GoFile", "GoFile API rate-limited (HTTP 429)")
@@ -435,14 +450,17 @@ class LinkResolver(
         return results
     }
 
-    private fun createGoFileGuestToken(userAgent: String): String {
+    private fun createGoFileGuestToken(
+        userAgent: String,
+        activeClient: OkHttpClient = httpClient
+    ): String {
         val req = Request.Builder()
             .url("https://api.gofile.io/accounts")
             .header("User-Agent", userAgent)
             .post(buildJsonObject { }.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        val bodyText = httpClient.newCall(req).execute().use { resp ->
+        val bodyText = activeClient.newCall(req).execute().use { resp ->
             if (resp.code == 429) {
                 throw LinkResolutionException(FailureCategory.RATE_LIMITED, "GoFile", "GoFile token API rate-limited (HTTP 429)")
             }
@@ -480,7 +498,8 @@ class LinkResolver(
     internal fun resolveDirect(
         url: String,
         customHeaders: Map<String, String>,
-        userAgent: String
+        userAgent: String,
+        activeClient: OkHttpClient = httpClient
     ): ResolvedMedia {
         val baseHeaders = buildMap {
             put("User-Agent", userAgent)
@@ -500,7 +519,7 @@ class LinkResolver(
         var finalUrl = url
 
         runCatching {
-            httpClient.newCall(headReq).execute().use { resp ->
+            activeClient.newCall(headReq).execute().use { resp ->
                 finalUrl = resp.request.url.toString()
                 if (resp.isSuccessful) {
                     contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
@@ -519,7 +538,7 @@ class LinkResolver(
                 get()
             }.build()
 
-            httpClient.newCall(probeReq).execute().use { resp ->
+            activeClient.newCall(probeReq).execute().use { resp ->
                 finalUrl = resp.request.url.toString()
                 if (!resp.isSuccessful && resp.code != 206) {
                     val retryAfterMs = SegmentedDownloadEngine.parseRetryAfterMs(resp.header("Retry-After"))

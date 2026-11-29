@@ -1,7 +1,9 @@
 package com.ghostmedia.downloader.engine.protocol
 
 import com.ghostmedia.downloader.data.model.ChunkSegment
+import com.ghostmedia.downloader.data.model.ProxyConfig
 import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
+import com.ghostmedia.downloader.engine.network.ProxySupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -73,11 +75,15 @@ class FtpDownloadEngine {
         }
     }
 
-    suspend fun probeSize(url: String): Long = withContext(Dispatchers.IO) {
+    suspend fun probeSize(url: String, proxyConfig: ProxyConfig? = null): Long = withContext(Dispatchers.IO) {
         val target = parseFtpUrl(url)
-        Socket().use { ctrl ->
-            ctrl.connect(InetSocketAddress(target.host, target.port), CONNECT_TIMEOUT_MS)
-            ctrl.soTimeout = READ_TIMEOUT_MS
+        ProxySupport.openTunneledSocket(
+            targetHost = target.host,
+            targetPort = target.port,
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            readTimeoutMs = READ_TIMEOUT_MS,
+            proxyConfig = proxyConfig
+        ).use { ctrl ->
             val reader = BufferedReader(InputStreamReader(ctrl.getInputStream()))
             val writer = BufferedWriter(OutputStreamWriter(ctrl.getOutputStream()))
 
@@ -100,14 +106,19 @@ class FtpDownloadEngine {
         url: String,
         outputFile: File,
         resumeOffset: Long,
+        proxyConfig: ProxyConfig? = null,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) = withContext(Dispatchers.IO) {
         val target = parseFtpUrl(url)
         outputFile.parentFile?.mkdirs()
 
-        Socket().use { ctrl ->
-            ctrl.connect(InetSocketAddress(target.host, target.port), CONNECT_TIMEOUT_MS)
-            ctrl.soTimeout = READ_TIMEOUT_MS
+        ProxySupport.openTunneledSocket(
+            targetHost = target.host,
+            targetPort = target.port,
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            readTimeoutMs = READ_TIMEOUT_MS,
+            proxyConfig = proxyConfig
+        ).use { ctrl ->
             val reader = BufferedReader(InputStreamReader(ctrl.getInputStream()))
             val writer = BufferedWriter(OutputStreamWriter(ctrl.getOutputStream()))
 
@@ -137,9 +148,13 @@ class FtpDownloadEngine {
                 }
             }
 
-            Socket().use { dataSock ->
-                dataSock.connect(InetSocketAddress(dataHost, dataPort), CONNECT_TIMEOUT_MS)
-                dataSock.soTimeout = READ_TIMEOUT_MS
+            ProxySupport.openTunneledSocket(
+                targetHost = dataHost,
+                targetPort = dataPort,
+                connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                readTimeoutMs = READ_TIMEOUT_MS,
+                proxyConfig = proxyConfig
+            ).use { dataSock ->
 
                 sendCommand(writer, "RETR ${target.remotePath}")
                 val retrReply = readReply(reader)

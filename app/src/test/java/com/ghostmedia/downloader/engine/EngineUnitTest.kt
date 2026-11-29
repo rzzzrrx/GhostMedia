@@ -4,12 +4,23 @@ import com.ghostmedia.downloader.data.model.AudioConversionRequest
 import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.data.model.DownloadCategory
+import com.ghostmedia.downloader.data.model.ProxyConfig
+import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.model.SourceType
+import com.ghostmedia.downloader.data.model.TaskProxyMode
 import com.ghostmedia.downloader.engine.browser.AdBlocker
+import com.ghostmedia.downloader.engine.download.BandwidthEstimator
 import com.ghostmedia.downloader.engine.download.ChunkHttpException
 import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
+import com.ghostmedia.downloader.engine.network.BrowserHttpProfile
+import com.ghostmedia.downloader.engine.network.BrowserTlsSocketFactory
+import com.ghostmedia.downloader.engine.network.HttpsProxySocketFactory
+import com.ghostmedia.downloader.engine.network.ProxyAutoDetector
+import com.ghostmedia.downloader.engine.network.ProxyClientFactory
+import com.ghostmedia.downloader.engine.network.ProxySupport
+import com.ghostmedia.downloader.engine.network.ProxyUriParser
 import com.ghostmedia.downloader.engine.protocol.DashParser
 import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
 import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
@@ -17,8 +28,12 @@ import com.ghostmedia.downloader.engine.protocol.HlsParser
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.MegaCrypto
 import com.ghostmedia.downloader.engine.resolver.toHex
+import com.ghostmedia.downloader.util.BatchUrlParser
+import com.ghostmedia.downloader.util.ClipboardLinkDetector
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.TlsVersion
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -29,6 +44,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
@@ -38,15 +54,21 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 
 class EngineUnitTest {
 
@@ -897,5 +919,617 @@ class EngineUnitTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun `browser TLS profile enforces Chrome cipher ordering, ALPN, and browser HTTP headers`() {
+        val spec = BrowserHttpProfile.buildChromeConnectionSpec()
+        val tlsVersions = spec.tlsVersions.orEmpty()
+        assertEquals(listOf(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2), tlsVersions)
+        assertEquals(BrowserHttpProfile.CHROME_CIPHER_SUITES, spec.cipherSuites)
+
+        // Verify reverse-ordered supported ciphers get sorted into Chrome order
+        val reversed = BrowserHttpProfile.CHROME_CIPHER_NAMES.reversed().toTypedArray()
+        val ordered = BrowserTlsSocketFactory.orderSupportedCiphers(reversed)
+        assertArrayEquals(BrowserHttpProfile.CHROME_CIPHER_NAMES.toTypedArray(), ordered)
+
+        // Verify SSLSocket configuration sets TLS 1.3/1.2, Chrome cipher order, and ALPN
+        val baseFactory = SSLContext.getDefault().socketFactory
+        val browserFactory = BrowserTlsSocketFactory(baseFactory)
+        val socket = browserFactory.createSocket() as SSLSocket
+        socket.use { sslSocket ->
+            assertTrue(sslSocket.enabledProtocols.contains("TLSv1.2"))
+            val enabledList = sslSocket.enabledCipherSuites.toList()
+            val expectedFiltered = BrowserHttpProfile.CHROME_CIPHER_NAMES.filter {
+                it in sslSocket.supportedCipherSuites
+            }
+            assertEquals(expectedFiltered, enabledList)
+            assertTrue(sslSocket.sslParameters.applicationProtocols.toList().containsAll(listOf("h2", "http/1.1")))
+        }
+
+        // Verify BrowserHeaderInterceptor injects Chrome headers without overwriting explicit ones
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+        server.start()
+        try {
+            val client = BrowserHttpProfile.createBrowserOkHttpClient(
+                userAgentProvider = { "Mozilla/5.0 Chrome/131.0.0.0 Test" }
+            )
+            client.newCall(Request.Builder().url(server.url("/default")).get().build()).execute().use {
+                assertTrue(it.isSuccessful)
+            }
+            val req1 = server.takeRequest()
+            assertEquals("Mozilla/5.0 Chrome/131.0.0.0 Test", req1.getHeader("User-Agent"))
+            assertEquals("?1", req1.getHeader("Sec-CH-UA-Mobile"))
+            assertEquals("\"Android\"", req1.getHeader("Sec-CH-UA-Platform"))
+            assertNotNull(req1.getHeader("Sec-CH-UA"))
+            assertEquals("cors", req1.getHeader("Sec-Fetch-Mode"))
+            assertEquals("en-US,en;q=0.9", req1.getHeader("Accept-Language"))
+
+            client.newCall(
+                Request.Builder()
+                    .url(server.url("/override"))
+                    .header("User-Agent", "CustomAgent/2.0")
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+            ).execute().use {
+                assertTrue(it.isSuccessful)
+            }
+            val req2 = server.takeRequest()
+            assertEquals("CustomAgent/2.0", req2.getHeader("User-Agent"))
+            assertEquals("application/json", req2.getHeader("Accept"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `auto bandwidth detection sizes chunks proportionally and probes before splitting`() = runTest {
+        val totalSize = 200L * 1024L * 1024L
+        val slowPlan = SegmentedDownloadEngine.planChunksForBandwidth(
+            totalBytes = totalSize,
+            maxThreads = 8,
+            bandwidthBytesPerSec = 128L * 1024L // 128 KB/s
+        )
+        assertTrue(slowPlan.targetThreads <= 2)
+        assertEquals(totalSize, slowPlan.chunks.sumOf { it.totalLength })
+        assertTrue(slowPlan.chunkSizeBytes <= 4L * 1024L * 1024L)
+
+        val fastPlan = SegmentedDownloadEngine.planChunksForBandwidth(
+            totalBytes = totalSize,
+            maxThreads = 8,
+            bandwidthBytesPerSec = 20L * 1024L * 1024L // 20 MB/s
+        )
+        assertEquals(8, fastPlan.targetThreads)
+        assertEquals(totalSize, fastPlan.chunks.sumOf { it.totalLength })
+        assertTrue(fastPlan.chunkSizeBytes >= 4L * 1024L * 1024L)
+
+        // End-to-end probe-then-plan download on a 2 MB file with 1 MB probe threshold
+        val payload = ByteArray(2 * 1024 * 1024) { ((it * 41) and 0xFF).toByte() }
+        val requestedRanges = mutableListOf<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")!!
+                synchronized(requestedRanges) { requestedRanges.add(range) }
+                val parts = range.removePrefix("bytes=").split("-")
+                val start = parts[0].toInt()
+                val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+            }
+        }
+        server.start()
+
+        try {
+            val estimator = BandwidthEstimator()
+            val tmpDir = Files.createTempDirectory("ghost_bw_probe_test").toFile()
+            val outFile = File(tmpDir, "probed.bin")
+            val engine = SegmentedDownloadEngine(
+                httpClient = OkHttpClient(),
+                bandwidthEstimator = estimator,
+                autoBandwidthProbeThresholdBytes = 1024L * 1024L
+            )
+
+            engine.download(
+                directUrl = server.url("/probed.bin").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = 4,
+                existingChunks = emptyList()
+            ) {}
+
+            assertArrayEquals(payload, outFile.readBytes())
+            assertEquals("bytes=0-${SegmentedDownloadEngine.PROBE_CHUNK_BYTES - 1L}", requestedRanges.first())
+            assertTrue(estimator.currentBps() > 0L)
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `dynamic thread allocation splits faster segment first and reduces threads on 503 throttling`() = runTest {
+        // Pure unit test: faster active segment is chosen over slower active segment of equal size
+        val chunks = mutableListOf(
+            ChunkSegment(id = 0, startByte = 0L, endByte = 4L * 1024L * 1024L - 1L, active = true),
+            ChunkSegment(id = 1, startByte = 4L * 1024L * 1024L, endByte = 8L * 1024L * 1024L - 1L, active = true)
+        )
+        val speeds = mapOf(
+            0 to 120_000L,    // slow segment
+            1 to 8_000_000L   // fast segment
+        )
+        val split = SegmentedDownloadEngine.trySplitFastestSegment(chunks, speeds)
+        assertNotNull(split)
+        assertFalse(split!!.active)
+        assertTrue(split.startByte > 4L * 1024L * 1024L)
+        assertEquals(0L, split.startByte % SegmentedDownloadEngine.BLOCK_ALIGN_BYTES)
+        assertEquals(8L * 1024L * 1024L, chunks.sumOf { it.totalLength })
+
+        // End-to-end HTTP 503 throttle reduction + recovery test
+        val payload = ByteArray(1024 * 1024) { ((it * 13) and 0xFF).toByte() }
+        val chunkHits = ConcurrentHashMap<Int, AtomicInteger>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val parts = request.getHeader("Range")!!.removePrefix("bytes=").split("-")
+                val start = parts[0].toInt()
+                val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                val bucket = start / (512 * 1024)
+                val hit = chunkHits.computeIfAbsent(bucket) { AtomicInteger(0) }.incrementAndGet()
+                if (bucket == 1 && hit <= 2) {
+                    return MockResponse()
+                        .setResponseCode(503)
+                        .addHeader("Retry-After", "1")
+                }
+                return MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+            }
+        }
+        server.start()
+
+        val backoffs = mutableListOf<Long>()
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_503_test").toFile()
+            val outFile = File(tmpDir, "throttled.bin")
+            val engine = SegmentedDownloadEngine(OkHttpClient()) { ms ->
+                synchronized(backoffs) { backoffs.add(ms) }
+            }
+
+            engine.download(
+                directUrl = server.url("/throttled.bin").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = 4,
+                existingChunks = emptyList()
+            ) {}
+
+            assertArrayEquals(payload, outFile.readBytes())
+            assertEquals(2, backoffs.size)
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `proxy uri parser and config formatting handle SOCKS5, HTTP, HTTPS, IPv6, and credentials`() {
+        val socks = ProxyUriParser.parseProxyString("socks5://alice:p%40ss@127.0.0.1:1080")
+        assertNotNull(socks)
+        assertEquals(ProxyType.SOCKS5, socks!!.type)
+        assertEquals("127.0.0.1", socks.host)
+        assertEquals(1080, socks.port)
+        assertEquals("alice", socks.username)
+        assertEquals("p@ss", socks.password)
+        assertTrue(socks.isExplicitProxy)
+        assertEquals("socks5://alice:p%40ss@127.0.0.1:1080", socks.toProxyUrl())
+
+        val https = ProxyUriParser.parseProxyString("https://proxy.example.com:8443")
+        assertNotNull(https)
+        assertEquals(ProxyType.HTTPS, https!!.type)
+        assertEquals("proxy.example.com", https.host)
+        assertEquals(8443, https.port)
+        assertEquals("https://proxy.example.com:8443", https.toProxyUrl())
+
+        val ipv6 = ProxyUriParser.parseProxyString("[::1]:7890", defaultType = ProxyType.HTTP)
+        assertNotNull(ipv6)
+        assertEquals(ProxyType.HTTP, ipv6!!.type)
+        assertEquals("::1", ipv6.host)
+        assertEquals(7890, ipv6.port)
+        assertEquals("http://[::1]:7890", ipv6.toProxyUrl())
+
+        assertNull(ProxyUriParser.parseProxyString(""))
+        assertNull(ProxyUriParser.parseProxyString("ftp://invalid:21"))
+        assertNull(ProxyUriParser.parseProxyString("host-without-port"))
+        assertFalse(ProxyConfig(ProxyType.HTTP, "127.0.0.1", 0).isExplicitProxy)
+    }
+
+    @Test
+    fun `proxy auto-detector resolves system properties, env vars, local SOCKS5 and HTTP probes, and per-task overrides`() {
+        val propDetector = ProxyAutoDetector(
+            systemPropertyGetter = { key ->
+                when (key) {
+                    "socksProxyHost" -> "10.0.0.5"
+                    "socksProxyPort" -> "10808"
+                    else -> null
+                }
+            },
+            envGetter = { null }
+        )
+        val propResult = propDetector.detect(probeLocalhost = false)
+        assertEquals(ProxyType.SOCKS5, propResult.config.type)
+        assertEquals("10.0.0.5", propResult.config.host)
+        assertEquals(10808, propResult.config.port)
+
+        val envDetector = ProxyAutoDetector(
+            systemPropertyGetter = { null },
+            envGetter = { key -> if (key == "ALL_PROXY") "https://edge.proxy:8443" else null }
+        )
+        val envResult = envDetector.detect(probeLocalhost = false)
+        assertEquals(ProxyType.HTTPS, envResult.config.type)
+        assertEquals("edge.proxy", envResult.config.host)
+        assertEquals(8443, envResult.config.port)
+
+        // Per-task override resolution: USE_GLOBAL, DIRECT, CUSTOM
+        val globalAuto = ProxyConfig(type = ProxyType.AUTO)
+        assertEquals(
+            ProxyConfig(ProxyType.HTTPS, "edge.proxy", 8443),
+            envDetector.resolveEffectiveProxy(globalAuto, TaskProxyMode.USE_GLOBAL, probeLocalhostOnAuto = false)
+        )
+        assertEquals(
+            ProxyConfig(type = ProxyType.NONE),
+            envDetector.resolveEffectiveProxy(globalAuto, TaskProxyMode.DIRECT, probeLocalhostOnAuto = false)
+        )
+        val customSocks = ProxyConfig(ProxyType.SOCKS5, "192.168.1.2", 1080)
+        assertEquals(
+            customSocks,
+            envDetector.resolveEffectiveProxy(globalAuto, TaskProxyMode.CUSTOM, customSocks, probeLocalhostOnAuto = false)
+        )
+
+        // Real localhost socket probe: SOCKS5 listener and HTTP listener
+        val socksListener = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val httpListener = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val socksThread = Thread {
+            runCatching {
+                socksListener.accept().use { s ->
+                    val inp = s.getInputStream()
+                    val ver = inp.read()
+                    val nMethods = inp.read()
+                    repeat(nMethods.coerceAtLeast(0)) { inp.read() }
+                    if (ver == 0x05) {
+                        s.getOutputStream().write(byteArrayOf(0x05, 0x00))
+                        s.getOutputStream().flush()
+                    }
+                }
+            }
+        }.apply { start() }
+        val httpThread = Thread {
+            runCatching {
+                // First probe attempts SOCKS5 greeting (rejected/closed), second probe sends HTTP OPTIONS
+                httpListener.accept().close()
+                httpListener.accept().use { s ->
+                    s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".toByteArray())
+                    s.getOutputStream().flush()
+                }
+            }
+        }.apply { start() }
+
+        try {
+            assertEquals(
+                ProxyType.SOCKS5,
+                ProxyAutoDetector.probeLocalProxyProtocol("127.0.0.1", socksListener.localPort)
+            )
+            assertEquals(
+                ProxyType.HTTP,
+                ProxyAutoDetector.probeLocalProxyProtocol("127.0.0.1", httpListener.localPort)
+            )
+            val localDetector = ProxyAutoDetector(
+                systemPropertyGetter = { null },
+                envGetter = { null },
+                localProbePorts = listOf(socksListener.localPort to ProxyType.SOCKS5)
+            )
+            // Start a second accept for localDetector
+            val secondSocks = Thread {
+                runCatching {
+                    socksListener.accept().use { s ->
+                        val inp = s.getInputStream()
+                        inp.read(); val n = inp.read(); repeat(n.coerceAtLeast(0)) { inp.read() }
+                        s.getOutputStream().write(byteArrayOf(0x05, 0x00))
+                        s.getOutputStream().flush()
+                    }
+                }
+            }.apply { start() }
+            val detected = localDetector.detect(probeLocalhost = true)
+            assertEquals(ProxyType.SOCKS5, detected.config.type)
+            assertEquals(socksListener.localPort, detected.config.port)
+            secondSocks.join(1500)
+        } finally {
+            socksThread.join(1500)
+            httpThread.join(1500)
+            socksListener.close()
+            httpListener.close()
+        }
+    }
+
+    @Test
+    fun `SOCKS5 proxy authenticates RFC 1929 and tunnels multi-thread SegmentedDownloadEngine traffic`() = runTest {
+        val payload = ByteArray(512 * 1024) { ((it * 43) and 0xFF).toByte() }
+        val targetServer = MockWebServer()
+        targetServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")
+                if (range != null && range.startsWith("bytes=")) {
+                    val parts = range.removePrefix("bytes=").split("-")
+                    val start = parts[0].toInt()
+                    val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Connection", "close")
+                        .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                        .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+                }
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Connection", "close")
+                    .setBody(Buffer().write(payload))
+            }
+        }
+        targetServer.start()
+
+        val socksServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val socksConnections = AtomicInteger(0)
+        val executor = Executors.newCachedThreadPool()
+        val acceptLoop = Thread {
+            while (!socksServer.isClosed) {
+                val client = runCatching { socksServer.accept() }.getOrNull() ?: break
+                executor.submit {
+                    runCatching {
+                        client.use { c ->
+                            val inp = c.getInputStream()
+                            val out = c.getOutputStream()
+                            val ver = inp.read()
+                            val nMethods = inp.read()
+                            val methods = ByteArray(nMethods)
+                            var r = 0
+                            while (r < nMethods) r += inp.read(methods, r, nMethods - r)
+                            assertEquals(0x05, ver)
+                            assertTrue(methods.contains(0x02.toByte()))
+                            out.write(byteArrayOf(0x05, 0x02)) // Require RFC 1929 user/pass
+                            out.flush()
+
+                            val authVer = inp.read()
+                            val uLen = inp.read()
+                            val uBytes = ByteArray(uLen).also { inp.readNBytes(it, 0, uLen) }
+                            val pLen = inp.read()
+                            val pBytes = ByteArray(pLen).also { inp.readNBytes(it, 0, pLen) }
+                            assertEquals(0x01, authVer)
+                            val ok = String(uBytes) == "ghost" && String(pBytes) == "secret"
+                            out.write(byteArrayOf(0x01, if (ok) 0x00 else 0x01))
+                            out.flush()
+                            if (!ok) return@use
+
+                            val cmdHead = ByteArray(4).also { inp.readNBytes(it, 0, 4) }
+                            assertEquals(0x01, cmdHead[1].toInt())
+                            val dstHost = when (cmdHead[3].toInt() and 0xFF) {
+                                0x01 -> {
+                                    val ip = ByteArray(4).also { inp.readNBytes(it, 0, 4) }
+                                    InetAddress.getByAddress(ip).hostAddress
+                                }
+                                0x03 -> {
+                                    val len = inp.read()
+                                    val dom = ByteArray(len).also { inp.readNBytes(it, 0, len) }
+                                    String(dom)
+                                }
+                                else -> throw IOException("Unexpected ATYP")
+                            }
+                            val portBytes = ByteArray(2).also { inp.readNBytes(it, 0, 2) }
+                            val dstPort = ((portBytes[0].toInt() and 0xFF) shl 8) or (portBytes[1].toInt() and 0xFF)
+
+                            Socket().use { upstream ->
+                                upstream.connect(InetSocketAddress(dstHost, dstPort), 5000)
+                                out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0))
+                                out.flush()
+                                socksConnections.incrementAndGet()
+
+                                val t1 = Thread {
+                                    runCatching { inp.copyTo(upstream.getOutputStream()); upstream.shutdownOutput() }
+                                }
+                                val t2 = Thread {
+                                    runCatching { upstream.getInputStream().copyTo(out); c.shutdownOutput() }
+                                }
+                                t1.start(); t2.start()
+                                t1.join(5000); t2.join(5000)
+                            }
+                        }
+                    }
+                }
+            }
+        }.apply { start() }
+
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_socks5_test").toFile()
+            val outFile = File(tmpDir, "tunneled.bin")
+            val proxyCfg = ProxyConfig(
+                type = ProxyType.SOCKS5,
+                host = "127.0.0.1",
+                port = socksServer.localPort,
+                username = "ghost",
+                password = "secret"
+            )
+            val proxiedClient = BrowserHttpProfile.createBrowserOkHttpClient(proxyConfig = proxyCfg)
+            val engine = SegmentedDownloadEngine(OkHttpClient())
+
+            engine.download(
+                directUrl = targetServer.url("/tunneled.bin").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = 2,
+                existingChunks = emptyList(),
+                httpClientOverride = proxiedClient
+            ) {}
+
+            assertTrue(socksConnections.get() >= 1)
+            assertArrayEquals(payload, outFile.readBytes())
+            tmpDir.deleteRecursively()
+        } finally {
+            socksServer.close()
+            acceptLoop.join(2000)
+            executor.shutdownNow()
+            targetServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `HTTP and HTTPS proxy builders configure OkHttp and ProxySupport tunnels HTTP CONNECT`() {
+        val httpProxyServer = MockWebServer()
+        httpProxyServer.enqueue(MockResponse().setResponseCode(407).addHeader("Proxy-Authenticate", "Basic realm=\"proxy\""))
+        httpProxyServer.enqueue(MockResponse().setResponseCode(200).setBody("via-http-proxy"))
+        httpProxyServer.start()
+
+        try {
+            val factory = ProxyClientFactory(OkHttpClient())
+            val httpCfg = ProxyConfig(
+                type = ProxyType.HTTP,
+                host = httpProxyServer.hostName,
+                port = httpProxyServer.port,
+                username = "u1",
+                password = "p1"
+            )
+            val httpClient = factory.clientFor(httpCfg)
+            httpClient.newCall(Request.Builder().url("http://download.example.test/file.bin").get().build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals("via-http-proxy", resp.body?.string())
+            }
+            httpProxyServer.takeRequest() // 407 challenge
+            val authedReq = httpProxyServer.takeRequest()
+            assertTrue(authedReq.getHeader("Proxy-Authorization")?.startsWith("Basic ") == true)
+
+            // Verify HTTPS proxy configures HTTP proxy route + HttpsProxySocketFactory
+            val httpsCfg = ProxyConfig(type = ProxyType.HTTPS, host = "proxy.tls.example", port = 8443, username = "u", password = "p")
+            val httpsBuilder = OkHttpClient.Builder()
+            ProxySupport.applyProxyToOkHttpBuilder(httpsBuilder, httpsCfg)
+            val builtHttps = httpsBuilder.build()
+            assertEquals(Proxy.Type.HTTP, builtHttps.proxy?.type())
+            assertTrue(builtHttps.socketFactory is HttpsProxySocketFactory)
+        } finally {
+            httpProxyServer.shutdown()
+        }
+
+        // Verify raw TCP HTTP CONNECT tunnel (used by FTP engine)
+        val connectServer = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val receivedConnect = StringBuilder()
+        val connectThread = Thread {
+            connectServer.accept().use { sock ->
+                val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                    receivedConnect.append(line).append('\n')
+                }
+                sock.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\nPING".toByteArray())
+                sock.getOutputStream().flush()
+            }
+        }.apply { start() }
+
+        try {
+            val tunneled = ProxySupport.openTunneledSocket(
+                targetHost = "ftp.example.com",
+                targetPort = 21,
+                connectTimeoutMs = 3000,
+                readTimeoutMs = 3000,
+                proxyConfig = ProxyConfig(ProxyType.HTTP, "127.0.0.1", connectServer.localPort, "u", "p")
+            )
+            tunneled.use { s ->
+                val buf = ByteArray(4)
+                val read = s.getInputStream().read(buf)
+                assertEquals(4, read)
+                assertEquals("PING", String(buf))
+            }
+            assertTrue(receivedConnect.toString().contains("CONNECT ftp.example.com:21 HTTP/1.1"))
+            assertTrue(receivedConnect.toString().contains("Proxy-Authorization: Basic"))
+        } finally {
+            connectThread.join(1500)
+            connectServer.close()
+        }
+    }
+
+    @Test
+    fun `batch url parser extracts, cleans, deduplicates, and classifies mixed multi-line URLs`() {
+        val raw = """
+            Grab these links:
+            (https://mega.nz/file/AbCd1234#Key987)
+            https://gofile.io/d/K8mN2p,
+            https://cdn.example.com/movie.mp4.
+            https://en.wikipedia.org/wiki/File_(archive).zip
+            https://mega.nz/file/AbCd1234#Key987
+            ftp://mirror.example.com/pub/image.iso
+            https://youtu.be/dQw4w9WgXcQ
+        """.trimIndent()
+
+        val urls = BatchUrlParser.parseUrls(raw)
+        assertEquals(
+            listOf(
+                "https://mega.nz/file/AbCd1234#Key987",
+                "https://gofile.io/d/K8mN2p",
+                "https://cdn.example.com/movie.mp4",
+                "https://en.wikipedia.org/wiki/File_(archive).zip",
+                "ftp://mirror.example.com/pub/image.iso",
+                "https://youtu.be/dQw4w9WgXcQ"
+            ),
+            urls
+        )
+
+        val items = BatchUrlParser.parseBatchItems(raw)
+        assertEquals(SourceType.MEGA, items[0].sourceType)
+        assertEquals(SourceType.GOFILE, items[1].sourceType)
+        assertEquals(SourceType.DIRECT, items[2].sourceType)
+        assertEquals("movie.mp4", items[2].suggestedFileName)
+        assertEquals(SourceType.FTP, items[4].sourceType)
+        assertEquals(SourceType.YTDLP, items[5].sourceType)
+    }
+
+    @Test
+    fun `clipboard link detector detects single and batch download links while ignoring non-download text`() {
+        assertNull(ClipboardLinkDetector.classifyClipboardText("just some random notes", null))
+        assertNull(ClipboardLinkDetector.classifyClipboardText("https://google.com", null))
+
+        val singleClip = "Check this out https://cdn.example.com/release/app-v2.apk"
+        val singleResult = ClipboardLinkDetector.classifyClipboardText(singleClip, null)
+        assertNotNull(singleResult)
+        assertFalse(singleResult!!.isBatch)
+        assertEquals("https://cdn.example.com/release/app-v2.apk", singleResult.primaryUrl)
+
+        // Same clipboard text already handled -> returns null
+        assertNull(ClipboardLinkDetector.classifyClipboardText(singleClip, singleClip))
+
+        val batchClip = """
+            https://mega.nz/file/AbCd#Key123
+            https://example.com/page-without-file
+            https://cdn.example.com/video.m3u8?token=xyz
+            https://example.com/get?download=1&id=99
+        """.trimIndent()
+        val batchResult = ClipboardLinkDetector.classifyClipboardText(batchClip, null)
+        assertNotNull(batchResult)
+        assertTrue(batchResult!!.isBatch)
+        assertEquals(
+            listOf(
+                "https://mega.nz/file/AbCd#Key123",
+                "https://cdn.example.com/video.m3u8?token=xyz",
+                "https://example.com/get?download=1&id=99"
+            ),
+            batchResult.urls
+        )
     }
 }

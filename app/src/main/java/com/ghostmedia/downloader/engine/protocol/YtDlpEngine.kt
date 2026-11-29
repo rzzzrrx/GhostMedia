@@ -52,13 +52,15 @@ class YtDlpEngine(
 
     suspend fun inspect(
         url: String,
-        includePlaylist: Boolean = false
+        includePlaylist: Boolean = false,
+        proxyUrl: String? = null
     ): List<ResolvedMedia> = withContext(Dispatchers.IO) {
         try {
             ensureInitialized()
             val req = YoutubeDLRequest(url).apply {
                 addOption("--dump-single-json")
                 if (!includePlaylist) addOption("--no-playlist")
+                if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
             }
             val info = YoutubeDL.getInstance().getInfo(req)
             val title = LinkResolver.sanitizeFileName(info.title ?: "video_${System.currentTimeMillis()}")
@@ -141,6 +143,8 @@ class YtDlpEngine(
         downloadSubtitles: Boolean,
         downloadPlaylist: Boolean,
         speedLimitKbPerSec: Int,
+        proxyUrl: String? = null,
+        httpClientOverride: OkHttpClient? = null,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) = withContext(Dispatchers.IO) {
         ensureInitialized()
@@ -150,6 +154,7 @@ class YtDlpEngine(
         if (!downloadPlaylist) {
             val infoReq = YoutubeDLRequest(originalUrl).apply {
                 addOption("--no-playlist")
+                if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
             }
             val info = runCatching { YoutubeDL.getInstance().getInfo(infoReq) }.getOrNull()
             val formats = info?.formats.orEmpty()
@@ -175,11 +180,11 @@ class YtDlpEngine(
                 val tempDir = File(outputFile.parentFile, ".yt_${System.currentTimeMillis()}").apply { mkdirs() }
                 try {
                     val videoTarget = if (audioUrl != null) File(tempDir, "v_stream.mp4") else outputFile
-                    downloadHttpWithSegmentedEngine(videoUrl, headers, videoTarget, threadCount, speedLimitKbPerSec, onProgress)
+                    downloadHttpWithSegmentedEngine(videoUrl, headers, videoTarget, threadCount, speedLimitKbPerSec, httpClientOverride, onProgress)
 
                     if (audioUrl != null) {
                         val audioTarget = File(tempDir, "a_stream.m4a")
-                        downloadHttpWithSegmentedEngine(audioUrl, headers, audioTarget, threadCount, speedLimitKbPerSec) {}
+                        downloadHttpWithSegmentedEngine(audioUrl, headers, audioTarget, threadCount, speedLimitKbPerSec, httpClientOverride) {}
                         val muxArgs = arrayOf(
                             "-y",
                             "-i", videoTarget.absolutePath,
@@ -202,6 +207,7 @@ class YtDlpEngine(
                                 addOption("--write-auto-subs")
                                 addOption("--sub-format", "srt/vtt/best")
                                 addOption("--no-playlist")
+                                if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
                                 addOption("-o", File(subDir, "${outputFile.nameWithoutExtension}.%(ext)s").absolutePath)
                             }
                             YoutubeDL.getInstance().execute(subReq, null)
@@ -240,6 +246,7 @@ class YtDlpEngine(
                 addOption("--write-subs")
                 addOption("--write-auto-subs")
             }
+            if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
             addOption("-o", outTemplate)
         }
         YoutubeDL.getInstance().execute(dlReq, null) { progress, _, _ ->
@@ -264,15 +271,17 @@ class YtDlpEngine(
         target: File,
         threadCount: Int,
         speedLimitKbPerSec: Int,
+        httpClientOverride: OkHttpClient?,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) {
+        val activeClient = httpClientOverride ?: httpClient
         var totalBytes = -1L
         var supportsRange = false
         val probeReq = Request.Builder().url(url).apply {
             headers.forEach { (k, v) -> header(k, v) }
             header("Range", "bytes=0-0")
         }.build()
-        httpClient.newCall(probeReq).execute().use { resp ->
+        activeClient.newCall(probeReq).execute().use { resp ->
             if (resp.code == 206) {
                 supportsRange = true
                 totalBytes = resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
@@ -289,6 +298,7 @@ class YtDlpEngine(
             threadCount = threadCount,
             existingChunks = emptyList(),
             speedLimitKbPerSec = speedLimitKbPerSec,
+            httpClientOverride = activeClient,
             onProgress = onProgress
         )
     }

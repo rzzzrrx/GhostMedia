@@ -7,14 +7,23 @@ import androidx.lifecycle.viewModelScope
 import com.ghostmedia.downloader.GhostMediaApp
 import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.data.model.DownloadCategory
 import com.ghostmedia.downloader.data.model.MediaProbeInfo
 import com.ghostmedia.downloader.data.model.ProtocolDownloadConfig
+import com.ghostmedia.downloader.data.model.ProxyConfig
+import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.model.StreamQualityOption
+import com.ghostmedia.downloader.data.model.TaskProxyMode
 import com.ghostmedia.downloader.data.settings.AppSettings
 import com.ghostmedia.downloader.engine.EnqueueOptions
 import com.ghostmedia.downloader.engine.StandaloneConversionState
+import com.ghostmedia.downloader.engine.network.ProxyUriParser
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
+import com.ghostmedia.downloader.util.BatchUrlItem
+import com.ghostmedia.downloader.util.BatchUrlParser
+import com.ghostmedia.downloader.util.ClipboardDetectionResult
+import com.ghostmedia.downloader.util.ClipboardLinkDetector
 import com.ghostmedia.downloader.util.MediaStoreHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,7 +44,11 @@ data class SniffedLink(
 
 data class AddDialogState(
     val isVisible: Boolean = false,
+    val isBatchMode: Boolean = false,
     val url: String = "",
+    val batchUrlsText: String = "",
+    val parsedBatchItems: List<BatchUrlItem> = emptyList(),
+    val excludedBatchUrls: Set<String> = emptySet(),
     val password: String = "",
     val customHeaders: Map<String, String> = emptyMap(),
     val isProbing: Boolean = false,
@@ -52,7 +65,38 @@ data class AddDialogState(
     val downloadPlaylist: Boolean = false,
     val liveDurationLimitMinutes: String = "",
     val expectedHash: String = "",
-    val hashAlgorithm: String = "AUTO"
+    val hashAlgorithm: String = "AUTO",
+    val proxyMode: TaskProxyMode = TaskProxyMode.USE_GLOBAL,
+    val customProxyType: ProxyType = ProxyType.SOCKS5,
+    val customProxyHost: String = "",
+    val customProxyPort: String = "",
+    val customProxyUsername: String = "",
+    val customProxyPassword: String = "",
+    val isDetectingProxy: Boolean = false,
+    val proxyAutoDetectNote: String? = null,
+    val customFolderUri: String? = null,
+    val hasUserSelectedFolder: Boolean = false
+) {
+    val selectedBatchUrls: List<String>
+        get() = parsedBatchItems.map { it.url }.filter { it !in excludedBatchUrls }
+
+    fun toCustomProxyConfigOrNull(): ProxyConfig? {
+        if (proxyMode != TaskProxyMode.CUSTOM) return null
+        if (customProxyType == ProxyType.AUTO) return ProxyConfig(type = ProxyType.AUTO)
+        if (customProxyType == ProxyType.NONE) return ProxyConfig(type = ProxyType.NONE)
+        return ProxyConfig(
+            type = customProxyType,
+            host = customProxyHost.trim(),
+            port = customProxyPort.toIntOrNull() ?: 0,
+            username = customProxyUsername,
+            password = customProxyPassword
+        )
+    }
+}
+
+data class ProxyUiFeedback(
+    val isDetecting: Boolean = false,
+    val statusMessage: String? = null
 )
 
 data class ConverterScreenState(
@@ -87,23 +131,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _converterState = MutableStateFlow(ConverterScreenState())
     val converterState: StateFlow<ConverterScreenState> = _converterState.asStateFlow()
 
+    private val _clipboardDetection = MutableStateFlow<ClipboardDetectionResult?>(null)
+    val clipboardDetection: StateFlow<ClipboardDetectionResult?> = _clipboardDetection.asStateFlow()
+
+    private val _proxyFeedback = MutableStateFlow(ProxyUiFeedback())
+    val proxyFeedback: StateFlow<ProxyUiFeedback> = _proxyFeedback.asStateFlow()
+
+    private var lastHandledClipboardText: String? = null
+
+    fun checkClipboardText(rawText: String?) {
+        if (!settings.value.clipboardDetectionEnabled) return
+        if (_addDialog.value.isVisible) return
+        val detected = ClipboardLinkDetector.classifyClipboardText(rawText, lastHandledClipboardText)
+        if (detected != null) {
+            _clipboardDetection.value = detected
+        }
+    }
+
+    fun dismissClipboardBanner() {
+        _clipboardDetection.value?.let { lastHandledClipboardText = it.rawText }
+        _clipboardDetection.value = null
+    }
+
+    fun acceptClipboardBanner() {
+        val current = _clipboardDetection.value ?: return
+        lastHandledClipboardText = current.rawText
+        _clipboardDetection.value = null
+        if (current.isBatch) {
+            openAddDialog(initialBatchUrls = current.urls, batchMode = true)
+        } else {
+            openAddDialog(initialUrl = current.primaryUrl, autoProbe = true)
+        }
+    }
+
     fun openAddDialog(
         initialUrl: String = "",
         headers: Map<String, String> = emptyMap(),
-        autoProbe: Boolean = false
+        autoProbe: Boolean = false,
+        initialBatchUrls: List<String> = emptyList(),
+        batchMode: Boolean = initialBatchUrls.size > 1
     ) {
         val currentSettings = settings.value
+        val batchText = initialBatchUrls.joinToString("\n")
+        val initialCategory = LinkResolver.classifyCategory(
+            initialUrl.substringAfterLast('/').substringBefore('?'),
+            null
+        )
         _addDialog.value = AddDialogState(
             isVisible = true,
+            isBatchMode = batchMode,
             url = initialUrl,
+            batchUrlsText = batchText,
+            parsedBatchItems = BatchUrlParser.parseBatchItems(batchText),
             customHeaders = headers,
             threadCount = currentSettings.defaultThreads,
             autoConvert = currentSettings.defaultAutoConvert,
             audioFormat = currentSettings.defaultAudioFormat,
             bitrateKbps = currentSettings.defaultAudioBitrateKbps,
-            deleteVideoAfterConvert = currentSettings.deleteVideoAfterConvert
+            deleteVideoAfterConvert = currentSettings.deleteVideoAfterConvert,
+            customFolderUri = currentSettings.lastFolderFor(initialCategory),
+            hasUserSelectedFolder = false
         )
-        if (autoProbe && initialUrl.isNotBlank()) {
+        if (!batchMode && autoProbe && initialUrl.isNotBlank()) {
             probeCurrentUrl()
         }
     }
@@ -112,8 +201,148 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _addDialog.value = _addDialog.value.copy(isVisible = false)
     }
 
+    fun updateDialogBatchMode(enabled: Boolean) {
+        _addDialog.update { st ->
+            if (enabled && st.batchUrlsText.isBlank() && st.url.isNotBlank()) {
+                val items = BatchUrlParser.parseBatchItems(st.url)
+                st.copy(isBatchMode = true, batchUrlsText = st.url, parsedBatchItems = items)
+            } else {
+                st.copy(isBatchMode = enabled)
+            }
+        }
+    }
+
+    fun updateDialogBatchText(text: String) {
+        val parsed = BatchUrlParser.parseBatchItems(text)
+        val validUrls = parsed.map { it.url }.toSet()
+        _addDialog.update { st ->
+            st.copy(
+                batchUrlsText = text,
+                parsedBatchItems = parsed,
+                excludedBatchUrls = st.excludedBatchUrls.intersect(validUrls)
+            )
+        }
+    }
+
+    fun toggleBatchItemSelected(url: String) {
+        _addDialog.update { st ->
+            val next = if (url in st.excludedBatchUrls) {
+                st.excludedBatchUrls - url
+            } else {
+                st.excludedBatchUrls + url
+            }
+            st.copy(excludedBatchUrls = next)
+        }
+    }
+
+    fun pasteIntoDialogFromClipboardText(rawText: String?) {
+        if (rawText.isNullOrBlank()) return
+        val urls = BatchUrlParser.parseUrls(rawText)
+        if (urls.size > 1) {
+            val joined = urls.joinToString("\n")
+            _addDialog.update { st ->
+                st.copy(
+                    isBatchMode = true,
+                    batchUrlsText = joined,
+                    parsedBatchItems = BatchUrlParser.parseBatchItems(joined),
+                    excludedBatchUrls = emptySet()
+                )
+            }
+        } else if (urls.size == 1) {
+            val single = urls.first()
+            _addDialog.update { st ->
+                if (st.isBatchMode) {
+                    val combined = listOf(st.batchUrlsText.trim(), single)
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n")
+                    st.copy(
+                        batchUrlsText = combined,
+                        parsedBatchItems = BatchUrlParser.parseBatchItems(combined)
+                    )
+                } else {
+                    st.copy(url = single, probeError = null)
+                }
+            }
+        } else {
+            _addDialog.update { st ->
+                if (st.isBatchMode) {
+                    st.copy(
+                        batchUrlsText = rawText,
+                        parsedBatchItems = BatchUrlParser.parseBatchItems(rawText)
+                    )
+                } else {
+                    st.copy(url = rawText.trim(), probeError = null)
+                }
+            }
+        }
+    }
+
     fun updateDialogUrl(url: String) {
         _addDialog.value = _addDialog.value.copy(url = url, probeError = null)
+    }
+
+    fun updateDialogProxyMode(mode: TaskProxyMode) {
+        _addDialog.value = _addDialog.value.copy(proxyMode = mode, proxyAutoDetectNote = null)
+    }
+
+    fun updateDialogCustomProxyType(type: ProxyType) {
+        _addDialog.value = _addDialog.value.copy(customProxyType = type)
+    }
+
+    fun updateDialogCustomProxyHost(hostInput: String) {
+        val parsed = if (hostInput.contains("://") || hostInput.contains('@')) {
+            ProxyUriParser.parseProxyString(hostInput, defaultType = _addDialog.value.customProxyType)
+        } else null
+        if (parsed != null) {
+            _addDialog.value = _addDialog.value.copy(
+                customProxyType = parsed.type,
+                customProxyHost = parsed.host,
+                customProxyPort = parsed.port.toString(),
+                customProxyUsername = parsed.username,
+                customProxyPassword = parsed.password,
+                proxyAutoDetectNote = "Parsed ${parsed.toDisplayLabel()}"
+            )
+        } else {
+            _addDialog.value = _addDialog.value.copy(customProxyHost = hostInput)
+        }
+    }
+
+    fun updateDialogCustomProxyPort(port: String) {
+        _addDialog.value = _addDialog.value.copy(customProxyPort = port.filter { it.isDigit() }.take(5))
+    }
+
+    fun updateDialogCustomProxyUsername(username: String) {
+        _addDialog.value = _addDialog.value.copy(customProxyUsername = username)
+    }
+
+    fun updateDialogCustomProxyPassword(password: String) {
+        _addDialog.value = _addDialog.value.copy(customProxyPassword = password)
+    }
+
+    fun autoDetectDialogProxy() {
+        viewModelScope.launch {
+            _addDialog.update { it.copy(isDetectingProxy = true, proxyAutoDetectNote = null) }
+            val result = orchestrator.detectAutoProxy()
+            _addDialog.update { st ->
+                if (result.config.isExplicitProxy) {
+                    st.copy(
+                        proxyMode = TaskProxyMode.CUSTOM,
+                        customProxyType = result.config.type,
+                        customProxyHost = result.config.host,
+                        customProxyPort = result.config.port.toString(),
+                        customProxyUsername = result.config.username,
+                        customProxyPassword = result.config.password,
+                        isDetectingProxy = false,
+                        proxyAutoDetectNote = "Detected: ${result.source}"
+                    )
+                } else {
+                    st.copy(
+                        isDetectingProxy = false,
+                        proxyAutoDetectNote = result.source
+                    )
+                }
+            }
+        }
     }
 
     fun updateDialogPassword(password: String) {
@@ -121,7 +350,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateDialogFileName(name: String) {
-        _addDialog.value = _addDialog.value.copy(editableFileName = name)
+        val current = _addDialog.value
+        val next = current.copy(editableFileName = name)
+        _addDialog.value = if (current.hasUserSelectedFolder) {
+            next
+        } else {
+            val category = inferDialogCategory(next)
+            next.copy(customFolderUri = settings.value.lastFolderFor(category))
+        }
+    }
+
+    fun updateDialogFolderUri(folderUri: String?) {
+        _addDialog.value = _addDialog.value.copy(
+            customFolderUri = folderUri?.takeIf { it.isNotBlank() },
+            hasUserSelectedFolder = true
+        )
+    }
+
+    private fun inferDialogCategory(state: AddDialogState): DownloadCategory {
+        val firstResolved = state.resolvedItems.firstOrNull()
+        val name = when {
+            state.editableFileName.isNotBlank() -> state.editableFileName
+            firstResolved != null -> firstResolved.fileName
+            else -> state.url.substringAfterLast('/').substringBefore('?')
+        }
+        return LinkResolver.classifyCategory(name, firstResolved?.mimeType)
     }
 
     fun updateDialogThreads(threads: Int) {
@@ -176,7 +429,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = orchestrator.inspectLink(
                 url = state.url.trim(),
                 password = state.password.takeIf { it.isNotBlank() },
-                includePlaylist = state.downloadPlaylist
+                includePlaylist = state.downloadPlaylist,
+                proxyMode = state.proxyMode,
+                customProxy = state.toCustomProxyConfigOrNull()
             )
             result.onSuccess { items ->
                 val first = items.firstOrNull()
@@ -197,9 +452,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun submitDownload(startPaused: Boolean) {
         val state = _addDialog.value
-        if (state.url.isBlank()) return
-        val chosenQuality = state.selectedQuality
         val limitSec = (state.liveDurationLimitMinutes.toLongOrNull() ?: 0L) * 60L
+        val protocolConfig = ProtocolDownloadConfig(
+            selectedQualityId = state.selectedQuality?.id,
+            selectedQualityLabel = state.selectedQuality?.label,
+            selectedAudioUrl = state.selectedQuality?.audioUrl,
+            downloadSubtitles = state.downloadSubtitles,
+            downloadPlaylist = state.downloadPlaylist,
+            liveDurationLimitSec = limitSec,
+            expectedHash = state.expectedHash.trim().takeIf { it.isNotEmpty() },
+            expectedHashAlgorithm = state.hashAlgorithm,
+            proxyMode = state.proxyMode,
+            customProxy = state.toCustomProxyConfigOrNull(),
+            customFolderUri = state.customFolderUri
+        )
+        val category = inferDialogCategory(state)
+        viewModelScope.launch {
+            settingsRepository.updateLastFolder(category, state.customFolderUri)
+        }
+
+        if (state.isBatchMode) {
+            val urls = state.selectedBatchUrls
+            if (urls.isEmpty()) return
+            orchestrator.enqueueBatchFromOptions(
+                urls = urls,
+                template = EnqueueOptions(
+                    url = urls.first(),
+                    password = state.password.takeIf { it.isNotBlank() },
+                    customHeaders = state.customHeaders,
+                    threadCount = state.threadCount,
+                    startPaused = startPaused,
+                    autoConvertToAudio = state.autoConvert,
+                    audioFormat = state.audioFormat,
+                    audioBitrateKbps = state.bitrateKbps,
+                    deleteVideoAfterConvert = state.deleteVideoAfterConvert,
+                    protocolConfig = protocolConfig
+                )
+            )
+            closeAddDialog()
+            return
+        }
+
+        if (state.url.isBlank()) return
         orchestrator.enqueueFromOptions(
             EnqueueOptions(
                 url = state.url.trim(),
@@ -212,17 +506,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 audioFormat = state.audioFormat,
                 audioBitrateKbps = state.bitrateKbps,
                 deleteVideoAfterConvert = state.deleteVideoAfterConvert,
-                selectedQualityUrl = chosenQuality?.url,
-                protocolConfig = ProtocolDownloadConfig(
-                    selectedQualityId = chosenQuality?.id,
-                    selectedQualityLabel = chosenQuality?.label,
-                    selectedAudioUrl = chosenQuality?.audioUrl,
-                    downloadSubtitles = state.downloadSubtitles,
-                    downloadPlaylist = state.downloadPlaylist,
-                    liveDurationLimitSec = limitSec,
-                    expectedHash = state.expectedHash.trim().takeIf { it.isNotEmpty() },
-                    expectedHashAlgorithm = state.hashAlgorithm
-                )
+                selectedQualityUrl = state.selectedQuality?.url,
+                protocolConfig = protocolConfig
             )
         )
         closeAddDialog()
@@ -324,4 +609,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDefaultBitrate(kbps: Int) = viewModelScope.launch { settingsRepo.updateAudioBitrate(kbps) }
     fun setDeleteAfterConvert(b: Boolean) = viewModelScope.launch { settingsRepo.updateDeleteAfterConvert(b) }
     fun setSpeedLimitKb(limit: Int) = viewModelScope.launch { settingsRepo.updateSpeedLimitKb(limit) }
+    fun setClipboardDetectionEnabled(enabled: Boolean) = viewModelScope.launch {
+        settingsRepo.updateClipboardDetection(enabled)
+        if (!enabled) _clipboardDetection.value = null
+    }
+    fun setGlobalProxy(proxy: ProxyConfig) = viewModelScope.launch {
+        settingsRepo.updateGlobalProxy(proxy)
+        _proxyFeedback.value = ProxyUiFeedback(
+            isDetecting = false,
+            statusMessage = "Saved: ${proxy.toDisplayLabel()}"
+        )
+    }
+
+    fun autoDetectGlobalProxy() {
+        viewModelScope.launch {
+            _proxyFeedback.value = ProxyUiFeedback(isDetecting = true, statusMessage = "Probing system & local proxy ports...")
+            val result = orchestrator.detectAutoProxy()
+            if (result.config.isExplicitProxy) {
+                settingsRepo.updateGlobalProxy(result.config)
+            }
+            _proxyFeedback.value = ProxyUiFeedback(
+                isDetecting = false,
+                statusMessage = result.source
+            )
+        }
+    }
 }

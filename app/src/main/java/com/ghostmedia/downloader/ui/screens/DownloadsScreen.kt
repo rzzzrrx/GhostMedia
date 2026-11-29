@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -62,6 +64,8 @@ import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.data.model.DownloadStatus
+import com.ghostmedia.downloader.data.model.ProtocolDownloadConfig
+import com.ghostmedia.downloader.data.model.TaskProxyMode
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.ui.components.ChunkDetailsGrid
 import com.ghostmedia.downloader.ui.components.ChunkProgressBar
@@ -69,6 +73,7 @@ import com.ghostmedia.downloader.ui.theme.CyanAccent
 import com.ghostmedia.downloader.ui.theme.EmeraldAccent
 import com.ghostmedia.downloader.ui.theme.RoseError
 import com.ghostmedia.downloader.ui.theme.VioletAccent
+import com.ghostmedia.downloader.util.ClipboardDetectionResult
 import com.ghostmedia.downloader.util.MediaStoreHelper
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -82,6 +87,10 @@ private enum class DownloadFilter(val label: String) {
 @Composable
 fun DownloadsScreen(
     tasks: List<DownloadTaskEntity>,
+    clipboardDetection: ClipboardDetectionResult? = null,
+    onAcceptClipboard: () -> Unit = {},
+    onDismissClipboard: () -> Unit = {},
+    onOpenBatchAdd: () -> Unit = {},
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
     onUpdateLink: (taskId: String, newUrl: String, headersText: String, password: String?) -> Unit,
@@ -131,9 +140,71 @@ fun DownloadsScreen(
                 }
             }
 
-            if (tasks.any { it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED }) {
-                TextButton(onClick = onClearFinished) {
-                    Text("Clear")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onOpenBatchAdd) {
+                    Icon(Icons.Default.PlaylistAdd, contentDescription = "Batch Add URLs")
+                }
+                if (tasks.any { it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED }) {
+                    TextButton(onClick = onClearFinished) {
+                        Text("Clear")
+                    }
+                }
+            }
+        }
+
+        if (clipboardDetection != null) {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ContentPaste,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = if (clipboardDetection.isBatch) {
+                                "${clipboardDetection.urls.size} download links in clipboard"
+                            } else {
+                                "Download link detected in clipboard"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    Text(
+                        text = clipboardDetection.primaryUrl,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = onDismissClipboard) {
+                            Text("Dismiss")
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(onClick = onAcceptClipboard) {
+                            Text(if (clipboardDetection.isBatch) "Batch Add (${clipboardDetection.urls.size})" else "Grab")
+                        }
+                    }
                 }
             }
         }
@@ -254,6 +325,12 @@ private fun DownloadTaskCard(
         runCatching { Json.decodeFromString<List<ChunkSegment>>(task.chunksJson) }
             .getOrDefault(emptyList())
     }
+    val protocolConfig = remember(task.protocolMetadataJson) {
+        runCatching {
+            Json { ignoreUnknownKeys = true }
+                .decodeFromString<ProtocolDownloadConfig>(task.protocolMetadataJson)
+        }.getOrDefault(ProtocolDownloadConfig())
+    }
 
     val fraction = if (task.totalBytes > 0L) {
         (task.downloadedBytes.toFloat() / task.totalBytes.toFloat()).coerceIn(0f, 1f)
@@ -300,6 +377,24 @@ private fun DownloadTaskCard(
                                     text = "${task.threadCount}T",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        val proxyBadge = when (protocolConfig.proxyMode) {
+                            TaskProxyMode.DIRECT -> "DIRECT"
+                            TaskProxyMode.CUSTOM -> protocolConfig.customProxy?.type?.label ?: "PROXY"
+                            TaskProxyMode.USE_GLOBAL -> null
+                        }
+                        if (proxyBadge != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = proxyBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
