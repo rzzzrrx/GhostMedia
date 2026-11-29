@@ -43,7 +43,7 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 
-internal data class YtDlpExecResult(
+data class YtDlpExecResult(
     val out: String,
     val err: String,
     val exitCode: Int
