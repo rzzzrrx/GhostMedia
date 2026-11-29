@@ -1,0 +1,56 @@
+package com.ghostmedia.downloader.data.db
+
+import android.content.Context
+import androidx.room.Database
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.TypeConverter
+import androidx.room.TypeConverters
+import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.data.model.DownloadStatus
+import com.ghostmedia.downloader.data.model.SourceType
+
+class DownloadConverters {
+    @TypeConverter
+    fun fromSourceType(value: SourceType): String = value.name
+
+    @TypeConverter
+    fun toSourceType(value: String): SourceType = SourceType.valueOf(value)
+
+    @TypeConverter
+    fun fromDownloadStatus(value: DownloadStatus): String = value.name
+
+    @TypeConverter
+    fun toDownloadStatus(value: String): DownloadStatus = DownloadStatus.valueOf(value)
+
+    @TypeConverter
+    fun fromAudioFormat(value: AudioFormat): String = value.name
+
+    @TypeConverter
+    fun toAudioFormat(value: String): AudioFormat = AudioFormat.valueOf(value)
+}
+
+@Database(
+    entities = [DownloadTaskEntity::class],
+    version = 1,
+    exportSchema = false
+)
+@TypeConverters(DownloadConverters::class)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun downloadDao(): DownloadDao
+
+    companion object {
+        @Volatile
+        private var instance: AppDatabase? = null
+
+        fun getInstance(context: Context): AppDatabase {
+            return instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    AppDatabase::class.java,
+                    "ghost_media.db"
+                ).build().also { instance = it }
+            }
+        }
+    }
+}

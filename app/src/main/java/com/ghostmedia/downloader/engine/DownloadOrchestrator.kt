@@ -1,0 +1,501 @@
+package com.ghostmedia.downloader.engine
+
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.ContextCompat
+import com.ghostmedia.downloader.data.db.DownloadDao
+import com.ghostmedia.downloader.data.db.DownloadTaskEntity
+import com.ghostmedia.downloader.data.model.AudioConversionRequest
+import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.data.model.ChunkSegment
+import com.ghostmedia.downloader.data.model.DownloadStatus
+import com.ghostmedia.downloader.data.model.MediaProbeInfo
+import com.ghostmedia.downloader.data.settings.SettingsRepository
+import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
+import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
+import com.ghostmedia.downloader.engine.resolver.LinkResolver
+import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
+import com.ghostmedia.downloader.service.TransferForegroundService
+import com.ghostmedia.downloader.util.MediaStoreHelper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+data class EnqueueOptions(
+    val url: String,
+    val password: String? = null,
+    val customFileName: String? = null,
+    val customHeaders: Map<String, String> = emptyMap(),
+    val threadCount: Int = 8,
+    val startPaused: Boolean = false,
+    val autoConvertToAudio: Boolean = true,
+    val audioFormat: AudioFormat = AudioFormat.MP3,
+    val audioBitrateKbps: Int = 192,
+    val deleteVideoAfterConvert: Boolean = false
+)
+
+data class StandaloneConversionState(
+    val isRunning: Boolean = false,
+    val inputFileName: String? = null,
+    val progress: Float = 0f,
+    val statusText: String = "",
+    val outputFilePath: String? = null,
+    val error: String? = null
+)
+
+class DownloadOrchestrator(
+    private val context: Context,
+    private val dao: DownloadDao,
+    private val settingsRepository: SettingsRepository,
+    private val linkResolver: LinkResolver,
+    private val downloadEngine: SegmentedDownloadEngine,
+    private val ffmpegConverter: FfmpegAudioConverter
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val json = Json { ignoreUnknownKeys = true }
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val queueMutex = Mutex()
+
+    private val _standaloneConversion = MutableStateFlow(StandaloneConversionState())
+    val standaloneConversion: StateFlow<StandaloneConversionState> = _standaloneConversion.asStateFlow()
+
+    val downloads: Flow<List<DownloadTaskEntity>> = dao.observeAll()
+
+    suspend fun inspectLink(url: String, password: String? = null): Result<List<ResolvedMedia>> {
+        return runCatching {
+            val settings = settingsRepository.settings.first()
+            linkResolver.resolve(url, password = password, userAgent = settings.userAgent)
+        }
+    }
+
+    fun enqueueFromOptions(options: EnqueueOptions) {
+        scope.launch {
+            val settings = settingsRepository.settings.first()
+            val taskId = UUID.randomUUID().toString()
+            val placeholder = DownloadTaskEntity(
+                id = taskId,
+                originalUrl = options.url.trim(),
+                headersJson = json.encodeToString(options.customHeaders),
+                fileName = LinkResolver.extractFileName(null, options.url.trim(), null),
+                sourceType = linkResolver.detectSourceType(options.url),
+                threadCount = options.threadCount,
+                status = DownloadStatus.RESOLVING,
+                autoConvertToAudio = options.autoConvertToAudio,
+                audioFormat = options.audioFormat,
+                audioBitrateKbps = options.audioBitrateKbps,
+                deleteVideoAfterConvert = options.deleteVideoAfterConvert
+            )
+            dao.upsert(placeholder)
+            ensureForegroundServiceRunning()
+
+            try {
+                val resolvedList = linkResolver.resolve(
+                    url = options.url.trim(),
+                    password = options.password,
+                    customHeaders = options.customHeaders,
+                    userAgent = settings.userAgent
+                )
+
+                // First resolved file reuses placeholder ID; additional GoFile folder items spawn queued tasks
+                resolvedList.forEachIndexed { idx, media ->
+                    val id = if (idx == 0) taskId else UUID.randomUUID().toString()
+                    val preferredName = if (idx == 0 && !options.customFileName.isNullOrBlank()) {
+                        LinkResolver.sanitizeFileName(options.customFileName)
+                    } else {
+                        media.fileName
+                    }
+                    val outputFile = uniqueFile(
+                        MediaStoreHelper.getAppDownloadDir(context),
+                        preferredName
+                    )
+                    val shouldAutoConvert = options.autoConvertToAudio &&
+                        LinkResolver.isLikelyVideoFile(outputFile.name, media.mimeType)
+
+                    val entity = DownloadTaskEntity(
+                        id = id,
+                        originalUrl = media.originalUrl,
+                        resolvedUrl = media.directUrl,
+                        headersJson = json.encodeToString(media.headers),
+                        fileName = outputFile.name,
+                        mimeType = media.mimeType,
+                        sourceType = media.sourceType,
+                        totalBytes = media.totalBytes,
+                        supportsRange = media.supportsRange,
+                        threadCount = options.threadCount,
+                        status = if (options.startPaused) DownloadStatus.PAUSED else DownloadStatus.QUEUED,
+                        outputFilePath = outputFile.absolutePath,
+                        megaKeyHex = media.megaKeyHex,
+                        megaNonceHex = media.megaNonceHex,
+                        autoConvertToAudio = shouldAutoConvert,
+                        audioFormat = options.audioFormat,
+                        audioBitrateKbps = options.audioBitrateKbps,
+                        deleteVideoAfterConvert = options.deleteVideoAfterConvert
+                    )
+                    dao.upsert(entity)
+                }
+                if (!options.startPaused) {
+                    scheduleNextQueuedTasks()
+                }
+            } catch (e: Exception) {
+                dao.upsert(
+                    placeholder.copy(
+                        status = DownloadStatus.FAILED,
+                        errorMessage = e.message ?: "Failed to resolve URL"
+                    )
+                )
+            }
+        }
+    }
+
+    fun pauseDownload(taskId: String) {
+        scope.launch {
+            activeJobs.remove(taskId)?.cancel()
+            val task = dao.getById(taskId) ?: return@launch
+            if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED) {
+                dao.update(
+                    task.copy(
+                        status = DownloadStatus.PAUSED,
+                        speedBytesPerSec = 0L
+                    )
+                )
+            }
+            scheduleNextQueuedTasks()
+        }
+    }
+
+    fun resumeDownload(taskId: String) {
+        scope.launch {
+            val task = dao.getById(taskId) ?: return@launch
+            if (task.status == DownloadStatus.PAUSED || task.status == DownloadStatus.FAILED) {
+                dao.update(
+                    task.copy(
+                        status = DownloadStatus.QUEUED,
+                        errorMessage = null
+                    )
+                )
+                ensureForegroundServiceRunning()
+                scheduleNextQueuedTasks()
+            }
+        }
+    }
+
+    fun cancelAndDelete(taskId: String) {
+        scope.launch {
+            activeJobs.remove(taskId)?.cancel()
+            val task = dao.getById(taskId)
+            if (task != null) {
+                runCatching {
+                    if (task.outputFilePath.isNotBlank()) File(task.outputFilePath).delete()
+                }
+                dao.deleteById(taskId)
+            }
+            scheduleNextQueuedTasks()
+        }
+    }
+
+    fun convertTaskToAudio(
+        taskId: String,
+        format: AudioFormat,
+        bitrateKbps: Int,
+        deleteVideoAfterConvert: Boolean = false
+    ) {
+        scope.launch {
+            val task = dao.getById(taskId) ?: return@launch
+            if (task.outputFilePath.isBlank() || !File(task.outputFilePath).exists()) return@launch
+            if (activeJobs.containsKey(taskId)) return@launch
+
+            ensureForegroundServiceRunning()
+            val job = launch {
+                runConversionForTask(
+                    task.copy(
+                        audioFormat = format,
+                        audioBitrateKbps = bitrateKbps,
+                        deleteVideoAfterConvert = deleteVideoAfterConvert
+                    )
+                )
+            }
+            activeJobs[taskId] = job
+            job.invokeOnCompletion { activeJobs.remove(taskId) }
+        }
+    }
+
+    suspend fun probeFile(path: String): MediaProbeInfo? = ffmpegConverter.probeMedia(path)
+
+    fun startStandaloneConversion(
+        inputPath: String,
+        format: AudioFormat,
+        bitrateKbps: Int,
+        deleteOriginal: Boolean
+    ) {
+        scope.launch {
+            val inputFile = File(inputPath)
+            _standaloneConversion.value = StandaloneConversionState(
+                isRunning = true,
+                inputFileName = inputFile.name,
+                progress = 0.01f,
+                statusText = "Preparing FFmpeg..."
+            )
+            ensureForegroundServiceRunning()
+
+            val baseName = inputFile.nameWithoutExtension
+            val outputDir = MediaStoreHelper.getAppAudioDir(context)
+            val result = ffmpegConverter.convertToAudio(
+                AudioConversionRequest(
+                    inputPath = inputPath,
+                    outputDir = outputDir.absolutePath,
+                    outputBaseName = baseName,
+                    format = format,
+                    bitrateKbps = bitrateKbps,
+                    deleteOriginalVideo = deleteOriginal
+                )
+            ) { pct, msg ->
+                _standaloneConversion.value = _standaloneConversion.value.copy(
+                    progress = pct,
+                    statusText = msg
+                )
+            }
+
+            result.onSuccess { outFile ->
+                MediaStoreHelper.publishToMediaStore(
+                    context = context,
+                    sourceFile = outFile,
+                    mimeType = format.mimeType,
+                    isAudio = true
+                )
+                _standaloneConversion.value = StandaloneConversionState(
+                    isRunning = false,
+                    inputFileName = inputFile.name,
+                    progress = 1f,
+                    statusText = "Saved ${outFile.name}",
+                    outputFilePath = outFile.absolutePath
+                )
+            }.onFailure { err ->
+                _standaloneConversion.value = StandaloneConversionState(
+                    isRunning = false,
+                    inputFileName = inputFile.name,
+                    progress = 0f,
+                    statusText = "Conversion failed",
+                    error = err.message ?: "FFmpeg conversion error"
+                )
+            }
+        }
+    }
+
+    fun clearFinished() {
+        scope.launch { dao.clearFinished() }
+    }
+
+    private suspend fun scheduleNextQueuedTasks() = queueMutex.withLock {
+        val settings = settingsRepository.settings.first()
+        val runningCount = activeJobs.size
+        val availableSlots = (settings.maxConcurrentDownloads - runningCount).coerceAtLeast(0)
+        if (availableSlots == 0) return
+
+        val queued = dao.getByStatuses(listOf(DownloadStatus.QUEUED)).sortedBy { it.createdAt }
+        queued.take(availableSlots).forEach { task ->
+            val job = scope.launch { executeDownloadTask(task.id) }
+            activeJobs[task.id] = job
+            job.invokeOnCompletion {
+                activeJobs.remove(task.id)
+                scope.launch { scheduleNextQueuedTasks() }
+            }
+        }
+    }
+
+    private suspend fun executeDownloadTask(taskId: String) {
+        val initialTask = dao.getById(taskId) ?: return
+        val settings = settingsRepository.settings.first()
+        var lastDbFlushMs = 0L
+
+        try {
+            // Re-resolve Mega/GoFile URL if resuming after a long pause where CDN URL may have expired
+            var currentTask = initialTask
+            if (currentTask.resolvedUrl.isNullOrBlank()) {
+                dao.update(currentTask.copy(status = DownloadStatus.RESOLVING))
+                val resolved = linkResolver.resolve(
+                    url = currentTask.originalUrl,
+                    userAgent = settings.userAgent
+                ).first()
+                val outFile = uniqueFile(MediaStoreHelper.getAppDownloadDir(context), resolved.fileName)
+                currentTask = currentTask.copy(
+                    resolvedUrl = resolved.directUrl,
+                    headersJson = json.encodeToString(resolved.headers),
+                    fileName = outFile.name,
+                    mimeType = resolved.mimeType,
+                    totalBytes = resolved.totalBytes,
+                    supportsRange = resolved.supportsRange,
+                    outputFilePath = outFile.absolutePath,
+                    megaKeyHex = resolved.megaKeyHex,
+                    megaNonceHex = resolved.megaNonceHex
+                )
+            }
+
+            dao.update(currentTask.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null))
+
+            val headers = runCatching {
+                json.decodeFromString<Map<String, String>>(currentTask.headersJson)
+            }.getOrDefault(emptyMap())
+
+            val existingChunks = runCatching {
+                json.decodeFromString<List<ChunkSegment>>(currentTask.chunksJson)
+            }.getOrDefault(emptyList())
+
+            val targetFile = File(currentTask.outputFilePath)
+
+            downloadEngine.download(
+                directUrl = currentTask.resolvedUrl!!,
+                headers = headers,
+                outputFile = targetFile,
+                totalBytes = currentTask.totalBytes,
+                supportsRange = currentTask.supportsRange,
+                threadCount = currentTask.threadCount,
+                existingChunks = existingChunks,
+                megaKeyHex = currentTask.megaKeyHex,
+                megaNonceHex = currentTask.megaNonceHex,
+                speedLimitKbPerSec = settings.speedLimitKbPerSec
+            ) { snapshot ->
+                val now = System.currentTimeMillis()
+                val isFinal = snapshot.totalBytes > 0L && snapshot.downloadedBytes >= snapshot.totalBytes
+                if (isFinal || now - lastDbFlushMs >= 650L) {
+                    lastDbFlushMs = now
+                    dao.updateProgress(
+                        id = taskId,
+                        downloadedBytes = snapshot.downloadedBytes,
+                        speedBytesPerSec = snapshot.speedBytesPerSec,
+                        chunksJson = json.encodeToString(snapshot.chunks)
+                    )
+                }
+            }
+
+            // Export video/file to public MediaStore Downloads/GhostMedia
+            val latest = dao.getById(taskId) ?: currentTask
+            MediaStoreHelper.publishToMediaStore(
+                context = context,
+                sourceFile = targetFile,
+                mimeType = latest.mimeType ?: "application/octet-stream",
+                isAudio = false
+            )
+
+            if (latest.autoConvertToAudio) {
+                runConversionForTask(latest)
+            } else {
+                dao.update(
+                    latest.copy(
+                        status = DownloadStatus.COMPLETED,
+                        speedBytesPerSec = 0L,
+                        completedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        } catch (ce: CancellationException) {
+            // Pause or cancel already updated DB status; preserve chunksJson if paused
+            throw ce
+        } catch (e: Exception) {
+            val latest = dao.getById(taskId) ?: initialTask
+            dao.update(
+                latest.copy(
+                    status = DownloadStatus.FAILED,
+                    speedBytesPerSec = 0L,
+                    errorMessage = e.message ?: "Download failed"
+                )
+            )
+        }
+    }
+
+    private suspend fun runConversionForTask(task: DownloadTaskEntity) {
+        dao.updateConversionState(
+            id = task.id,
+            status = DownloadStatus.CONVERTING,
+            progress = 0.01f,
+            message = "Starting FFmpeg..."
+        )
+
+        val videoFile = File(task.outputFilePath)
+        val audioDir = MediaStoreHelper.getAppAudioDir(context)
+        val result = ffmpegConverter.convertToAudio(
+            AudioConversionRequest(
+                inputPath = videoFile.absolutePath,
+                outputDir = audioDir.absolutePath,
+                outputBaseName = videoFile.nameWithoutExtension,
+                format = task.audioFormat,
+                bitrateKbps = task.audioBitrateKbps,
+                deleteOriginalVideo = task.deleteVideoAfterConvert
+            )
+        ) { progress, msg ->
+            scope.launch {
+                dao.updateConversionState(
+                    id = task.id,
+                    status = DownloadStatus.CONVERTING,
+                    progress = progress,
+                    message = msg
+                )
+            }
+        }
+
+        result.onSuccess { audioFile ->
+            MediaStoreHelper.publishToMediaStore(
+                context = context,
+                sourceFile = audioFile,
+                mimeType = task.audioFormat.mimeType,
+                isAudio = true
+            )
+            val latest = dao.getById(task.id) ?: task
+            dao.update(
+                latest.copy(
+                    status = DownloadStatus.COMPLETED,
+                    speedBytesPerSec = 0L,
+                    conversionProgress = 1f,
+                    conversionMessage = "Audio ready: ${audioFile.name}",
+                    convertedAudioPath = audioFile.absolutePath,
+                    completedAt = System.currentTimeMillis()
+                )
+            )
+        }.onFailure { err ->
+            val latest = dao.getById(task.id) ?: task
+            dao.update(
+                latest.copy(
+                    status = DownloadStatus.COMPLETED,
+                    speedBytesPerSec = 0L,
+                    conversionProgress = 0f,
+                    conversionMessage = "Conversion error: ${err.message}",
+                    completedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    private fun ensureForegroundServiceRunning() {
+        val intent = Intent(context, TransferForegroundService::class.java)
+        runCatching {
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+
+    private fun uniqueFile(dir: File, fileName: String): File {
+        val base = fileName.substringBeforeLast('.', fileName)
+        val ext = fileName.substringAfterLast('.', "")
+        var candidate = File(dir, fileName)
+        var counter = 1
+        while (candidate.exists()) {
+            val nextName = if (ext.isNotEmpty()) "${base}_$counter.$ext" else "${base}_$counter"
+            candidate = File(dir, nextName)
+            counter++
+        }
+        return candidate
+    }
+}

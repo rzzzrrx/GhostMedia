@@ -1,0 +1,222 @@
+package com.ghostmedia.downloader.engine
+
+import com.ghostmedia.downloader.data.model.AudioConversionRequest
+import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
+import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
+import com.ghostmedia.downloader.engine.resolver.LinkResolver
+import com.ghostmedia.downloader.engine.resolver.MegaCrypto
+import com.ghostmedia.downloader.engine.resolver.toHex
+import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+class EngineUnitTest {
+
+    @Test
+    fun `mega key parsing and arbitrary-offset CTR decryption matches full encryption`() {
+        val rawKey = ByteArray(32) { (it * 7 + 3).toByte() }
+        val keyB64Url = Base64.getUrlEncoder().withoutPadding().encodeToString(rawKey)
+        val parsed = MegaCrypto.parseFileKey(keyB64Url)
+
+        val plaintext = ByteArray(5000) { ((it * 13) and 0xFF).toByte() }
+
+        val fullIv = ByteArray(16)
+        System.arraycopy(parsed.nonce, 0, fullIv, 0, 8)
+        val encCipher = Cipher.getInstance("AES/CTR/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(parsed.aesKey, "AES"), IvParameterSpec(fullIv))
+        }
+        val ciphertext = encCipher.doFinal(plaintext)
+
+        // Decrypt second slice starting at non-16-aligned offset 1373
+        val offset = 1373
+        val slice = ciphertext.copyOfRange(offset, ciphertext.size)
+        val decryptor = MegaCrypto.createStreamDecryptor(parsed.aesKey, parsed.nonce, offset.toLong())
+        decryptor.decryptInPlace(slice, slice.size)
+
+        assertArrayEquals(plaintext.copyOfRange(offset, plaintext.size), slice)
+    }
+
+    @Test
+    fun `chunk splitting and dynamic work stealing preserve full contiguous range`() {
+        val totalBytes = 10L * 1024L * 1024L
+        val chunks = SegmentedDownloadEngine.createInitialChunks(totalBytes, 4).toMutableList()
+        assertEquals(4, chunks.size)
+        assertEquals(totalBytes, chunks.sumOf { it.totalLength })
+
+        // Simulate worker 0 finishing early while worker 1 still has a large chunk
+        chunks[0] = chunks[0].copy(currentOffset = chunks[0].endByte + 1L)
+        val stolen = SegmentedDownloadEngine.tryStealChunk(chunks)
+        assertNotNull(stolen)
+        assertEquals(5, chunks.size)
+        assertEquals(totalBytes, chunks.sumOf { it.totalLength })
+    }
+
+    @Test
+    fun `segmented engine downloads and verifies multi-range MockWebServer response`() = runTest {
+        val payload = ByteArray(2 * 1024 * 1024) { ((it * 31) and 0xFF).toByte() }
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val rangeHeader = request.getHeader("Range")
+                if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                    val parts = rangeHeader.removePrefix("bytes=").split("-")
+                    val start = parts[0].toInt()
+                    val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                    val slice = payload.copyOfRange(start, end + 1)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                        .setBody(Buffer().write(slice))
+                }
+                return MockResponse().setResponseCode(200).setBody(Buffer().write(payload))
+            }
+        }
+        server.start()
+
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_dl_test").toFile()
+            val outFile = File(tmpDir, "test.bin")
+            val engine = SegmentedDownloadEngine(OkHttpClient())
+
+            engine.download(
+                directUrl = server.url("/video.mp4").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = 4,
+                existingChunks = emptyList()
+            ) {}
+
+            assertArrayEquals(payload, outFile.readBytes())
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `segmented engine decrypts Mega CTR stream across multi-thread chunks`() = runTest {
+        val rawKey = ByteArray(32) { (it + 11).toByte() }
+        val keyB64Url = Base64.getUrlEncoder().withoutPadding().encodeToString(rawKey)
+        val parsed = MegaCrypto.parseFileKey(keyB64Url)
+
+        val plaintext = ByteArray(1536 * 1024) { ((it * 17) and 0xFF).toByte() }
+        val iv = ByteArray(16).also { System.arraycopy(parsed.nonce, 0, it, 0, 8) }
+        val ciphertext = Cipher.getInstance("AES/CTR/NoPadding").run {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(parsed.aesKey, "AES"), IvParameterSpec(iv))
+            doFinal(plaintext)
+        }
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")!!.removePrefix("bytes=").split("-")
+                val start = range[0].toInt()
+                val end = range[1].toInt().coerceAtMost(ciphertext.lastIndex)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setBody(Buffer().write(ciphertext.copyOfRange(start, end + 1)))
+            }
+        }
+        server.start()
+
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_mega_test").toFile()
+            val outFile = File(tmpDir, "mega_video.mp4")
+            val engine = SegmentedDownloadEngine(OkHttpClient())
+
+            engine.download(
+                directUrl = server.url("/mega").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = plaintext.size.toLong(),
+                supportsRange = true,
+                threadCount = 4,
+                existingChunks = emptyList(),
+                megaKeyHex = parsed.aesKey.toHex(),
+                megaNonceHex = parsed.nonce.toHex()
+            ) {}
+
+            assertArrayEquals(plaintext, outFile.readBytes())
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `link resolver parses Mega and GoFile URLs and GoFile JSON`() {
+        val megaParsed = LinkResolver.parseMegaUrl("https://mega.nz/file/AbCd1234#XyZ98765_abcd-efg")
+        assertNotNull(megaParsed)
+        assertEquals("AbCd1234", megaParsed?.fileId)
+        assertEquals("XyZ98765_abcd-efg", megaParsed?.key)
+
+        val goFileId = LinkResolver.extractGoFileContentId("https://gofile.io/d/K8mN2p")
+        assertEquals("K8mN2p", goFileId)
+
+        val resolver = LinkResolver(OkHttpClient())
+        val sampleJson = """
+            {
+              "status": "ok",
+              "data": {
+                "type": "folder",
+                "children": {
+                  "item1": {
+                    "type": "file",
+                    "name": "clip.mp4",
+                    "size": 10485760,
+                    "mimetype": "video/mp4",
+                    "link": "https://store1.gofile.io/download/clip.mp4"
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val resolved = resolver.parseGoFileContentResponse(
+            originalUrl = "https://gofile.io/d/K8mN2p",
+            bodyText = sampleJson,
+            token = "guest_tok_123",
+            userAgent = "TestAgent"
+        )
+        assertEquals(1, resolved.size)
+        assertEquals("clip.mp4", resolved[0].fileName)
+        assertEquals("accountToken=guest_tok_123", resolved[0].headers["Cookie"])
+    }
+
+    @Test
+    fun `ffmpeg arg builder builds expected MP3 and COPY commands`() {
+        val mp3Args = FfmpegAudioConverter.buildFfmpegArgs(
+            AudioConversionRequest(
+                inputPath = "/tmp/video.mp4",
+                outputDir = "/tmp/out",
+                outputBaseName = "video",
+                format = AudioFormat.MP3,
+                bitrateKbps = 320
+            ),
+            outputPath = "/tmp/out/video.mp3"
+        )
+        assertTrue(mp3Args.contains("-vn"))
+        assertTrue(mp3Args.contains("libmp3lame"))
+        assertTrue(mp3Args.contains("320k"))
+
+        val copyExt = FfmpegAudioConverter.resolveOutputExtension(AudioFormat.COPY, "aac")
+        assertEquals("m4a", copyExt)
+    }
+}

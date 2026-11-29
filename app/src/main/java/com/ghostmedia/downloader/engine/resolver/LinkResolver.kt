@@ -1,0 +1,449 @@
+package com.ghostmedia.downloader.engine.resolver
+
+import com.ghostmedia.downloader.data.model.SourceType
+import com.ghostmedia.downloader.data.settings.AppSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.net.URLDecoder
+import java.security.MessageDigest
+
+data class ResolvedMedia(
+    val originalUrl: String,
+    val directUrl: String,
+    val fileName: String,
+    val totalBytes: Long,
+    val supportsRange: Boolean,
+    val mimeType: String?,
+    val headers: Map<String, String>,
+    val sourceType: SourceType,
+    val megaKeyHex: String? = null,
+    val megaNonceHex: String? = null
+)
+
+class LinkResolver(
+    private val httpClient: OkHttpClient
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun resolve(
+        url: String,
+        password: String? = null,
+        customHeaders: Map<String, String> = emptyMap(),
+        userAgent: String = AppSettings.DEFAULT_USER_AGENT
+    ): List<ResolvedMedia> = withContext(Dispatchers.IO) {
+        val trimmed = url.trim()
+        when {
+            isMegaUrl(trimmed) -> listOf(resolveMega(trimmed, userAgent))
+            isGoFileUrl(trimmed) -> resolveGoFile(trimmed, password, userAgent)
+            else -> listOf(resolveDirect(trimmed, customHeaders, userAgent))
+        }
+    }
+
+    fun detectSourceType(url: String): SourceType {
+        val trimmed = url.trim()
+        return when {
+            isMegaUrl(trimmed) -> SourceType.MEGA
+            isGoFileUrl(trimmed) -> SourceType.GOFILE
+            else -> SourceType.DIRECT
+        }
+    }
+
+    private fun isMegaUrl(url: String): Boolean =
+        url.contains("mega.nz/", ignoreCase = true) || url.contains("mega.co.nz/", ignoreCase = true)
+
+    private fun isGoFileUrl(url: String): Boolean =
+        url.contains("gofile.io/", ignoreCase = true)
+
+    /**
+     * Resolves public Mega.nz file links:
+     * - https://mega.nz/file/<id>#<key>
+     * - https://mega.nz/#!<id>!<key>
+     */
+    internal fun resolveMega(url: String, userAgent: String): ResolvedMedia {
+        val parsed = parseMegaUrl(url)
+            ?: throw IOException("Unsupported Mega URL format. Expected https://mega.nz/file/<id>#<key>")
+
+        val fileKey = MegaCrypto.parseFileKey(parsed.key)
+        val payload = """[{"a":"g","g":1,"p":"${parsed.fileId}"}]"""
+        val request = Request.Builder()
+            .url("https://g.api.mega.nz/cs?id=1")
+            .header("User-Agent", userAgent)
+            .post(payload.toRequestBody("application/json".toMediaType()))
+            .build()
+
+        val bodyText = httpClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Mega API returned HTTP ${resp.code}")
+            }
+            resp.body?.string() ?: throw IOException("Empty Mega API response")
+        }
+
+        val root = json.parseToJsonElement(bodyText)
+        if (root is JsonArray && root.isNotEmpty()) {
+            val first = root[0]
+            if (first is JsonObject) {
+                val errCode = first["e"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                if (errCode != null && errCode < 0) {
+                    throw IOException("Mega error code $errCode (${describeMegaError(errCode)})")
+                }
+                val directUrl = first["g"]?.jsonPrimitive?.contentOrNull
+                    ?: throw IOException("Mega did not return a download URL")
+                val size = first["s"]?.jsonPrimitive?.longOrNull ?: -1L
+                val attrB64 = first["at"]?.jsonPrimitive?.contentOrNull
+                val fileName = attrB64?.let { MegaCrypto.decryptFileName(it, fileKey.aesKey) }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "mega_${parsed.fileId}.bin"
+
+                return ResolvedMedia(
+                    originalUrl = url,
+                    directUrl = directUrl,
+                    fileName = sanitizeFileName(fileName),
+                    totalBytes = size,
+                    supportsRange = true,
+                    mimeType = guessMimeFromFileName(fileName),
+                    headers = mapOf("User-Agent" to userAgent),
+                    sourceType = SourceType.MEGA,
+                    megaKeyHex = fileKey.aesKeyHex(),
+                    megaNonceHex = fileKey.nonceHex()
+                )
+            } else {
+                val errCode = first.jsonPrimitive.contentOrNull?.toIntOrNull()
+                if (errCode != null && errCode < 0) {
+                    throw IOException("Mega error code $errCode (${describeMegaError(errCode)})")
+                }
+            }
+        }
+        throw IOException("Unexpected Mega API response: $bodyText")
+    }
+
+    /**
+     * Resolves GoFile links (`https://gofile.io/d/<contentId>`) using a guest account token.
+     */
+    internal fun resolveGoFile(
+        url: String,
+        password: String?,
+        userAgent: String
+    ): List<ResolvedMedia> {
+        val contentId = extractGoFileContentId(url)
+            ?: throw IOException("Could not extract GoFile content ID from URL")
+
+        val token = createGoFileGuestToken(userAgent)
+
+        val apiUrl = buildString {
+            append("https://api.gofile.io/contents/")
+            append(contentId)
+            append("?wt=4fd6sg89d7s6")
+            if (!password.isNullOrBlank()) {
+                append("&password=")
+                append(sha256Hex(password))
+            }
+        }
+
+        val request = Request.Builder()
+            .url(apiUrl)
+            .header("Authorization", "Bearer $token")
+            .header("User-Agent", userAgent)
+            .get()
+            .build()
+
+        val bodyText = httpClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("GoFile API returned HTTP ${resp.code}")
+            }
+            resp.body?.string() ?: throw IOException("Empty GoFile API response")
+        }
+
+        return parseGoFileContentResponse(
+            originalUrl = url,
+            bodyText = bodyText,
+            token = token,
+            userAgent = userAgent
+        )
+    }
+
+    internal fun parseGoFileContentResponse(
+        originalUrl: String,
+        bodyText: String,
+        token: String,
+        userAgent: String
+    ): List<ResolvedMedia> {
+        val root = json.parseToJsonElement(bodyText).jsonObject
+        val status = root["status"]?.jsonPrimitive?.contentOrNull
+        if (status != "ok") {
+            throw IOException("GoFile error status: ${status ?: "unknown"}")
+        }
+
+        val data = root["data"]?.jsonObject
+            ?: throw IOException("GoFile response missing data object")
+
+        val results = mutableListOf<ResolvedMedia>()
+        val headers = mapOf(
+            "Cookie" to "accountToken=$token",
+            "User-Agent" to userAgent,
+            "Referer" to "https://gofile.io/"
+        )
+
+        fun collectFile(obj: JsonObject) {
+            val type = obj["type"]?.jsonPrimitive?.contentOrNull
+            if (type == "file") {
+                val link = obj["link"]?.jsonPrimitive?.contentOrNull ?: return
+                val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "gofile_download.bin"
+                val size = obj["size"]?.jsonPrimitive?.longOrNull ?: -1L
+                val mime = obj["mimetype"]?.jsonPrimitive?.contentOrNull
+                results += ResolvedMedia(
+                    originalUrl = originalUrl,
+                    directUrl = link,
+                    fileName = sanitizeFileName(name),
+                    totalBytes = size,
+                    supportsRange = true,
+                    mimeType = mime ?: guessMimeFromFileName(name),
+                    headers = headers,
+                    sourceType = SourceType.GOFILE
+                )
+            }
+        }
+
+        val children = data["children"]?.jsonObject
+        if (children != null && children.isNotEmpty()) {
+            children.values.forEach { child ->
+                if (child is JsonObject) collectFile(child)
+            }
+        } else {
+            collectFile(data)
+        }
+
+        if (results.isEmpty()) {
+            throw IOException("No downloadable files found in GoFile link (folder may require a password or be empty)")
+        }
+        return results
+    }
+
+    private fun createGoFileGuestToken(userAgent: String): String {
+        val req = Request.Builder()
+            .url("https://api.gofile.io/accounts")
+            .header("User-Agent", userAgent)
+            .post(buildJsonObject { }.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        val bodyText = httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("GoFile account creation failed: HTTP ${resp.code}")
+            }
+            resp.body?.string() ?: throw IOException("Empty GoFile account response")
+        }
+
+        val root = json.parseToJsonElement(bodyText).jsonObject
+        val status = root["status"]?.jsonPrimitive?.contentOrNull
+        if (status != "ok") {
+            throw IOException("GoFile guest token failed: ${status ?: "unknown"}")
+        }
+        return root["data"]?.jsonObject?.get("token")?.jsonPrimitive?.contentOrNull
+            ?: throw IOException("GoFile response missing guest token")
+    }
+
+    /**
+     * Probes a direct HTTP/HTTPS URL via HEAD (with fallback to `Range: bytes=0-0` GET)
+     * to determine filename, Content-Length, and byte-range support.
+     */
+    internal fun resolveDirect(
+        url: String,
+        customHeaders: Map<String, String>,
+        userAgent: String
+    ): ResolvedMedia {
+        val baseHeaders = buildMap {
+            put("User-Agent", userAgent)
+            putAll(customHeaders)
+        }
+
+        // Try HEAD first
+        val headReq = Request.Builder().url(url).apply {
+            baseHeaders.forEach { (k, v) -> header(k, v) }
+            head()
+        }.build()
+
+        var contentLength = -1L
+        var acceptRanges = false
+        var contentDisposition: String? = null
+        var contentType: String? = null
+        var finalUrl = url
+
+        runCatching {
+            httpClient.newCall(headReq).execute().use { resp ->
+                finalUrl = resp.request.url.toString()
+                if (resp.isSuccessful) {
+                    contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    acceptRanges = resp.header("Accept-Ranges")?.equals("bytes", ignoreCase = true) == true
+                    contentDisposition = resp.header("Content-Disposition")
+                    contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                }
+            }
+        }
+
+        // Many CDNs ignore HEAD or omit Accept-Ranges on HEAD; confirm with a 1-byte Range GET
+        if (!acceptRanges || contentLength <= 0L) {
+            val probeReq = Request.Builder().url(finalUrl).apply {
+                baseHeaders.forEach { (k, v) -> header(k, v) }
+                header("Range", "bytes=0-0")
+                get()
+            }.build()
+
+            httpClient.newCall(probeReq).execute().use { resp ->
+                finalUrl = resp.request.url.toString()
+                if (resp.code == 206) {
+                    acceptRanges = true
+                    val cr = resp.header("Content-Range") // e.g. bytes 0-0/123456
+                    val parsedTotal = cr?.substringAfterLast('/')?.toLongOrNull()
+                    if (parsedTotal != null && parsedTotal > 0L) {
+                        contentLength = parsedTotal
+                    }
+                } else if (resp.isSuccessful && contentLength <= 0L) {
+                    contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                }
+                if (contentDisposition == null) {
+                    contentDisposition = resp.header("Content-Disposition")
+                }
+                if (contentType == null) {
+                    contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                }
+            }
+        }
+
+        val fileName = extractFileName(contentDisposition, finalUrl, contentType)
+        return ResolvedMedia(
+            originalUrl = url,
+            directUrl = finalUrl,
+            fileName = sanitizeFileName(fileName),
+            totalBytes = contentLength,
+            supportsRange = acceptRanges && contentLength > 0L,
+            mimeType = contentType ?: guessMimeFromFileName(fileName),
+            headers = baseHeaders,
+            sourceType = SourceType.DIRECT
+        )
+    }
+
+    companion object {
+        private val MEGA_FILE_REGEX =
+            Regex("""mega(?:\.co)?\.nz/file/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)""")
+        private val MEGA_LEGACY_REGEX =
+            Regex("""mega(?:\.co)?\.nz/#!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+)""")
+        private val GOFILE_REGEX =
+            Regex("""gofile\.io/d/([A-Za-z0-9_-]+)""")
+        private val CONTENT_DISP_UTF8 =
+            Regex("""filename\*\s*=\s*UTF-8''([^;\r\n]+)""", RegexOption.IGNORE_CASE)
+        private val CONTENT_DISP_PLAIN =
+            Regex("""filename\s*=\s*"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
+
+        data class ParsedMegaLink(val fileId: String, val key: String)
+
+        fun parseMegaUrl(url: String): ParsedMegaLink? {
+            MEGA_FILE_REGEX.find(url)?.let {
+                return ParsedMegaLink(it.groupValues[1], it.groupValues[2])
+            }
+            MEGA_LEGACY_REGEX.find(url)?.let {
+                return ParsedMegaLink(it.groupValues[1], it.groupValues[2])
+            }
+            return null
+        }
+
+        fun extractGoFileContentId(url: String): String? =
+            GOFILE_REGEX.find(url)?.groupValues?.getOrNull(1)
+
+        fun extractFileName(
+            contentDisposition: String?,
+            url: String,
+            mimeType: String?
+        ): String {
+            if (!contentDisposition.isNullOrBlank()) {
+                CONTENT_DISP_UTF8.find(contentDisposition)?.groupValues?.getOrNull(1)?.let { encoded ->
+                    return runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(encoded)
+                }
+                CONTENT_DISP_PLAIN.find(contentDisposition)?.groupValues?.getOrNull(1)?.let { plain ->
+                    return plain.trim()
+                }
+            }
+            val pathSegment = url.substringBefore('?').substringBefore('#')
+                .substringAfterLast('/')
+                .let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+                .trim()
+
+            if (pathSegment.isNotBlank() && pathSegment.contains('.')) {
+                return pathSegment
+            }
+            val ext = mimeToExtension(mimeType)
+            return if (pathSegment.isNotBlank()) "$pathSegment.$ext" else "download_${System.currentTimeMillis()}.$ext"
+        }
+
+        fun sanitizeFileName(name: String): String {
+            val cleaned = name.replace(Regex("""[\\/:*?"<>|]"""), "_").trim()
+            return cleaned.ifBlank { "download_${System.currentTimeMillis()}.bin" }
+        }
+
+        fun mimeToExtension(mimeType: String?): String = when (mimeType?.lowercase()) {
+            "video/mp4" -> "mp4"
+            "video/x-matroska" -> "mkv"
+            "video/webm" -> "webm"
+            "video/quicktime" -> "mov"
+            "video/x-msvideo" -> "avi"
+            "audio/mpeg" -> "mp3"
+            "audio/mp4" -> "m4a"
+            "audio/ogg", "audio/opus" -> "opus"
+            "audio/flac" -> "flac"
+            "audio/wav", "audio/x-wav" -> "wav"
+            else -> "bin"
+        }
+
+        fun guessMimeFromFileName(name: String): String? {
+            return when (name.substringAfterLast('.', "").lowercase()) {
+                "mp4", "m4v" -> "video/mp4"
+                "mkv" -> "video/x-matroska"
+                "webm" -> "video/webm"
+                "mov" -> "video/quicktime"
+                "avi" -> "video/x-msvideo"
+                "flv" -> "video/x-flv"
+                "ts" -> "video/mp2t"
+                "mp3" -> "audio/mpeg"
+                "m4a", "aac" -> "audio/mp4"
+                "opus" -> "audio/opus"
+                "flac" -> "audio/flac"
+                "wav" -> "audio/wav"
+                else -> null
+            }
+        }
+
+        fun isLikelyVideoFile(name: String, mimeType: String?): Boolean {
+            if (mimeType?.startsWith("video/", ignoreCase = true) == true) return true
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return ext in setOf("mp4", "mkv", "webm", "mov", "avi", "flv", "wmv", "ts", "m4v", "3gp")
+        }
+
+        private fun sha256Hex(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        private fun describeMegaError(code: Int): String = when (code) {
+            -2 -> "Invalid arguments"
+            -9 -> "File or folder not found"
+            -11 -> "Access denied"
+            -16 -> "Account blocked"
+            -17 -> "Bandwidth quota exceeded"
+            -18 -> "Resource temporarily unavailable"
+            else -> "API failure"
+        }
+    }
+}

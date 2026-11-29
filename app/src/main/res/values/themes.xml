@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.GhostMediaDownloader" parent="android:Theme.Material.NoActionBar" />
+</resources>
