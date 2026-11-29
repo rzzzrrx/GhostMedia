@@ -395,7 +395,7 @@ class EngineUnitTest {
     @Test
     fun `segmented engine recovers from premature EOF and saves progress for chunk-level resume`() = runTest {
         val payload = ByteArray(1024 * 1024) { ((it * 19) and 0xFF).toByte() }
-        val attemptCounter = AtomicInteger(0)
+        val chunkZeroStarts = mutableListOf<Int>()
 
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
@@ -404,14 +404,20 @@ class EngineUnitTest {
                 val start = parts[0].toInt()
                 val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
 
-                // On chunk 0's first request, cut stream halfway (unexpected EOF)
-                if (start == 0 && attemptCounter.getAndIncrement() == 0) {
-                    val partial = payload.copyOfRange(0, 64 * 1024)
-                    return MockResponse()
-                        .setResponseCode(206)
-                        .addHeader("Content-Length", (end - start + 1).toString())
-                        .setBody(Buffer().write(partial))
-                        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                if (start < 512 * 1024) {
+                    val isFirst = synchronized(chunkZeroStarts) {
+                        chunkZeroStarts.add(start)
+                        chunkZeroStarts.size == 1
+                    }
+                    // On chunk 0's first request, cut stream at 64 KB (unexpected EOF)
+                    if (isFirst) {
+                        val partial = payload.copyOfRange(0, 64 * 1024)
+                        return MockResponse()
+                            .setResponseCode(206)
+                            .addHeader("Content-Length", (end - start + 1).toString())
+                            .setBody(Buffer().write(partial))
+                            .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                    }
                 }
                 return MockResponse()
                     .setResponseCode(206)
@@ -438,7 +444,7 @@ class EngineUnitTest {
             ) { snap -> lastSnapshot = snap }
 
             assertArrayEquals(payload, outFile.readBytes())
-            assertTrue(attemptCounter.get() >= 2)
+            assertEquals(listOf(0, 64 * 1024), chunkZeroStarts)
             assertNotNull(lastSnapshot)
             assertEquals(payload.size.toLong(), lastSnapshot!!.downloadedBytes)
             tmpDir.deleteRecursively()
