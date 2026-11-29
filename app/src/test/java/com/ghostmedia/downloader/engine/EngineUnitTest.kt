@@ -32,6 +32,7 @@ import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
 import com.ghostmedia.downloader.engine.protocol.HlsParser
 import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import com.ghostmedia.downloader.engine.protocol.YtDlpExecResult
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.MegaCrypto
 import com.ghostmedia.downloader.engine.resolver.toHex
@@ -1720,7 +1721,8 @@ class EngineUnitTest {
         assertTrue(directAutoOpts.any { it.first == "--extractor-retries" && it.second == "1" })
         assertTrue(directAutoOpts.any { it.first == "--no-playlist" })
         assertFalse(directAutoOpts.any { it.first == "--yes-playlist" })
-        assertTrue(directAutoOpts.any { it.first == "--proxy" && it.second == "" })
+        assertTrue(directAutoOpts.any { it.first == "--proxy=" && it.second == null })
+        assertFalse(directAutoOpts.any { it.second != null && it.second!!.isBlank() })
         assertTrue(directAutoOpts.any { it.first == "--concurrent-fragments" && it.second == "4" })
         assertTrue(directAutoOpts.any { it.first == "-f" && it.second == "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best" })
         assertEquals("bestvideo[height<=720]+bestaudio/best[height<=720]/best", YtDlpEngine.resolveFormatSelector("720p"))
@@ -1744,6 +1746,88 @@ class EngineUnitTest {
         assertFalse(playlistProxyOpts.any { it.first == "--merge-output-format" })
         assertTrue(playlistProxyOpts.any { it.first == "--limit-rate" && it.second == "2048K" })
         assertTrue(playlistProxyOpts.any { it.first == "--write-subs" })
+    }
+
+    @Test
+    fun `yt-dlp YoutubeDLRequest buildCommand keeps -f paired with format selector and uses single-token --proxy= in Direct mode`() = runTest {
+        val targetUrl = "https://www.youtube.com/watch?v=u_QS0sjg6YU"
+        val presets = listOf(
+            "480p" to "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            "1080p" to "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+        )
+        val directProxyInputs = listOf(null, "", "   ")
+
+        for (directProxy in directProxyInputs) {
+            for ((presetId, expectedFormat) in presets) {
+                val request: YoutubeDLRequest = YtDlpEngine.buildDownloadRequest(
+                    effectiveUrl = targetUrl,
+                    outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
+                    threadCount = 0,
+                    selectedQualityId = presetId,
+                    downloadSubtitles = false,
+                    downloadPlaylist = false,
+                    speedLimitKbPerSec = 0,
+                    proxyUrl = directProxy
+                )
+                val cmd = request.buildCommand()
+
+                assertTrue("Expected single-token --proxy= in $cmd", cmd.contains("--proxy="))
+                assertFalse("Unexpected bare --proxy in Direct mode: $cmd", cmd.contains("--proxy"))
+
+                cmd.forEachIndexed { idx, token ->
+                    if (token == "--proxy") {
+                        val next = cmd.getOrNull(idx + 1)
+                        assertNotNull(next)
+                        assertFalse("Bare --proxy preceded flag $next in $cmd", next!!.startsWith("-"))
+                    }
+                }
+
+                val formatFlagIdx = cmd.indexOf("-f")
+                assertTrue("Expected -f flag in $cmd", formatFlagIdx >= 0 && formatFlagIdx + 1 < cmd.size)
+                assertEquals(expectedFormat, cmd[formatFlagIdx + 1])
+                assertEquals(targetUrl, cmd.last())
+            }
+        }
+
+        // Verify explicit proxy credentials are masked when logging buildCommand()
+        val tmpDir = Files.createTempDirectory("ghost_yt_proxy_log").toFile()
+        val logs = mutableListOf<String>()
+        try {
+            val context = mockk<android.content.Context>(relaxed = true)
+            val engine = YtDlpEngine(
+                context = context,
+                logger = { _, msg -> synchronized(logs) { logs.add(msg) } },
+                requestExecutor = { req, _, callback ->
+                    val cmd = req.buildCommand()
+                    val proxyIdx = cmd.indexOf("--proxy")
+                    assertTrue(proxyIdx >= 0 && proxyIdx + 1 < cmd.size)
+                    assertEquals("http://alice:s3cr3t@127.0.0.1:8080", cmd[proxyIdx + 1])
+                    val fIdx = cmd.indexOf("-f")
+                    assertEquals("bestvideo[height<=480]+bestaudio/best[height<=480]/best", cmd[fIdx + 1])
+
+                    val outFile = File(tmpDir, "Sample.mp4")
+                    outFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+                    callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
+                    YtDlpExecResult(out = "", err = "", exitCode = 0)
+                },
+                versionProvider = { "2026.11.25" }
+            )
+
+            engine.download(
+                taskId = "proxy_log_task",
+                originalUrl = targetUrl,
+                stagingDir = tmpDir,
+                selectedQualityId = "480p",
+                proxyUrl = "http://alice:s3cr3t@127.0.0.1:8080"
+            ) {}
+
+            val buildCmdLog = logs.firstOrNull { it.contains("buildCommand=") }
+            assertNotNull("Expected buildCommand log entry", buildCmdLog)
+            assertTrue(buildCmdLog!!.contains("http://***:***@127.0.0.1:8080"))
+            assertFalse(logs.any { it.contains("alice") || it.contains("s3cr3t") })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     @Test
