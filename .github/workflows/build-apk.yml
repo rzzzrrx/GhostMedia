@@ -34,10 +34,14 @@ jobs:
         run: gradle testDebugUnitTest
 
       - name: Build Debug APK
-        run: gradle assembleDebug -PversionCode=${{ 10 + github.run_number }} -PversionName=1.0.${{ github.run_number }}
+        run: |
+          VER_CODE=$((10 + GITHUB_RUN_NUMBER))
+          gradle assembleDebug -PversionCode="$VER_CODE" -PversionName="1.0.${GITHUB_RUN_NUMBER}"
 
       - name: Build Release APK (unsigned)
-        run: gradle assembleRelease -PversionCode=${{ 10 + github.run_number }} -PversionName=1.0.${{ github.run_number }}
+        run: |
+          VER_CODE=$((10 + GITHUB_RUN_NUMBER))
+          gradle assembleRelease -PversionCode="$VER_CODE" -PversionName="1.0.${GITHUB_RUN_NUMBER}"
 
       - name: Sign Release APK with persistent release certificate
         env:
