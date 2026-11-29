@@ -2,6 +2,7 @@ package com.ghostmedia.downloader.engine
 
 import com.ghostmedia.downloader.data.model.AudioConversionRequest
 import com.ghostmedia.downloader.data.model.AudioFormat
+import com.ghostmedia.downloader.data.model.DownloadCategory
 import com.ghostmedia.downloader.engine.browser.AdBlocker
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
@@ -293,5 +294,14 @@ class EngineUnitTest {
         assertFalse(AdBlocker.shouldBlock("https://mega.nz/file/AbCd#Key", true))
         assertFalse(AdBlocker.shouldBlock("https://gofile.io/d/K8mN2p", true))
         assertFalse(AdBlocker.shouldBlock("https://store1.gofile.io/download/clip.mp4", false))
+    }
+
+    @Test
+    fun `link resolver classifies downloads into 1DM category folders`() {
+        assertEquals(DownloadCategory.VIDEOS, LinkResolver.classifyCategory("movie.mkv", null))
+        assertEquals(DownloadCategory.VIDEOS, LinkResolver.classifyCategory("stream", "video/mp4"))
+        assertEquals(DownloadCategory.MUSICS, LinkResolver.classifyCategory("track.mp3", null))
+        assertEquals(DownloadCategory.MUSICS, LinkResolver.classifyCategory("voice.m4a", "audio/mp4"))
+        assertEquals(DownloadCategory.OTHERS, LinkResolver.classifyCategory("archive.zip", "application/zip"))
     }
 }

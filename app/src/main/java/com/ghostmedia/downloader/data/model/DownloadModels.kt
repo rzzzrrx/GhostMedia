@@ -9,6 +9,12 @@ enum class SourceType {
     MEGA
 }
 
+enum class DownloadCategory(val folderName: String) {
+    VIDEOS("Videos"),
+    MUSICS("Musics"),
+    OTHERS("Others")
+}
+
 @Serializable
 enum class DownloadStatus {
     QUEUED,

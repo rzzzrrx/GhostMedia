@@ -119,8 +119,9 @@ class DownloadOrchestrator(
                     } else {
                         media.fileName
                     }
+                    val category = LinkResolver.classifyCategory(preferredName, media.mimeType)
                     val outputFile = uniqueFile(
-                        MediaStoreHelper.getAppDownloadDir(context),
+                        MediaStoreHelper.getAppDownloadDir(context, category),
                         preferredName
                     )
                     val shouldAutoConvert = options.autoConvertToAudio &&
@@ -336,7 +337,11 @@ class DownloadOrchestrator(
                     url = currentTask.originalUrl,
                     userAgent = settings.userAgent
                 ).first()
-                val outFile = uniqueFile(MediaStoreHelper.getAppDownloadDir(context), resolved.fileName)
+                val category = LinkResolver.classifyCategory(resolved.fileName, resolved.mimeType)
+                val outFile = uniqueFile(
+                    MediaStoreHelper.getAppDownloadDir(context, category),
+                    resolved.fileName
+                )
                 currentTask = currentTask.copy(
                     resolvedUrl = resolved.directUrl,
                     headersJson = json.encodeToString(resolved.headers),
@@ -387,13 +392,15 @@ class DownloadOrchestrator(
                 }
             }
 
-            // Export video/file to public MediaStore Downloads/GhostMedia
+            // Export video/file to public MediaStore Downloads/GhostMedia/{Videos,Musics,Others}
             val latest = dao.getById(taskId) ?: currentTask
+            val category = LinkResolver.classifyCategory(latest.fileName, latest.mimeType)
             MediaStoreHelper.publishToMediaStore(
                 context = context,
                 sourceFile = targetFile,
                 mimeType = latest.mimeType ?: "application/octet-stream",
-                isAudio = false
+                isAudio = false,
+                category = category
             )
 
             if (latest.autoConvertToAudio) {

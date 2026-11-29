@@ -1,5 +1,6 @@
 package com.ghostmedia.downloader.engine.resolver
 
+import com.ghostmedia.downloader.data.model.DownloadCategory
 import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.settings.AppSettings
 import kotlinx.coroutines.Dispatchers
@@ -429,6 +430,18 @@ class LinkResolver(
             if (mimeType?.startsWith("video/", ignoreCase = true) == true) return true
             val ext = name.substringAfterLast('.', "").lowercase()
             return ext in setOf("mp4", "mkv", "webm", "mov", "avi", "flv", "wmv", "ts", "m4v", "3gp")
+        }
+
+        fun isLikelyAudioFile(name: String, mimeType: String?): Boolean {
+            if (mimeType?.startsWith("audio/", ignoreCase = true) == true) return true
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return ext in setOf("mp3", "m4a", "aac", "opus", "ogg", "flac", "wav", "mka", "wma")
+        }
+
+        fun classifyCategory(name: String, mimeType: String?): DownloadCategory = when {
+            isLikelyVideoFile(name, mimeType) -> DownloadCategory.VIDEOS
+            isLikelyAudioFile(name, mimeType) -> DownloadCategory.MUSICS
+            else -> DownloadCategory.OTHERS
         }
 
         private fun sha256Hex(input: String): String {

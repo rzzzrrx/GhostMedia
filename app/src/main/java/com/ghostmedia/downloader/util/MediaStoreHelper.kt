@@ -11,21 +11,25 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
+import com.ghostmedia.downloader.data.model.DownloadCategory
 import java.io.File
 import java.io.FileOutputStream
 
 object MediaStoreHelper {
 
-    fun getAppDownloadDir(context: Context): File {
+    fun getAppDownloadDir(
+        context: Context,
+        category: DownloadCategory = DownloadCategory.OTHERS
+    ): File {
         val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         if (publicDir != null) {
-            val ghostDir = File(publicDir, "GhostMedia")
+            val ghostDir = File(publicDir, "GhostMedia/${category.folderName}")
             if ((ghostDir.exists() || ghostDir.mkdirs()) && ghostDir.canWrite()) {
                 return ghostDir
             }
         }
         val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-        return File(base, "GhostMedia").apply { mkdirs() }
+        return File(base, "GhostMedia/${category.folderName}").apply { mkdirs() }
     }
 
     fun getAppAudioDir(context: Context): File {
@@ -42,13 +46,15 @@ object MediaStoreHelper {
 
     /**
      * Indexes or publishes a completed download/audio file into Android's public MediaStore.
-     * Avoids copying the whole file when [sourceFile] already resides in public storage.
+     * Downloads go into Download/GhostMedia/{Videos,Musics,Others}, while converted video-to-audio
+     * files stay in their own Music/GhostMedia folder.
      */
     fun publishToMediaStore(
         context: Context,
         sourceFile: File,
         mimeType: String,
-        isAudio: Boolean
+        isAudio: Boolean,
+        category: DownloadCategory? = null
     ): Uri? {
         if (!sourceFile.exists()) return null
 
@@ -71,7 +77,8 @@ object MediaStoreHelper {
         val relativePath = if (isAudio) {
             "${Environment.DIRECTORY_MUSIC}/GhostMedia"
         } else {
-            "${Environment.DIRECTORY_DOWNLOADS}/GhostMedia"
+            val sub = (category ?: DownloadCategory.OTHERS).folderName
+            "${Environment.DIRECTORY_DOWNLOADS}/GhostMedia/$sub"
         }
 
         val values = ContentValues().apply {
