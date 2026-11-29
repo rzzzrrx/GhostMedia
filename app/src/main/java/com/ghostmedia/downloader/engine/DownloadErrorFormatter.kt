@@ -1,6 +1,7 @@
 package com.ghostmedia.downloader.engine
 
 import com.ghostmedia.downloader.engine.download.ChunkHttpException
+import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -40,24 +41,30 @@ object DownloadErrorFormatter {
 
     fun format(throwable: Throwable): FormattedDownloadError {
         if (throwable is LinkResolutionException) {
+            val detailText = throwable.message?.takeIf { it.isNotBlank() && !YtDlpEngine.isBareClassName(it) }
+                ?: YtDlpEngine.formatYtDlpError(throwable.cause ?: throwable)
             return when (throwable.category) {
                 FailureCategory.FILE_NOT_FOUND -> FormattedDownloadError(
                     category = FailureCategory.FILE_NOT_FOUND,
                     title = "File not found (${throwable.sourceLabel})",
-                    detail = throwable.message ?: "The requested file was removed or does not exist.",
+                    detail = detailText,
                     nextStep = "Check that the link is still active or request a new link."
                 )
                 FailureCategory.RATE_LIMITED -> FormattedDownloadError(
                     category = FailureCategory.RATE_LIMITED,
                     title = "Rate-limited (${throwable.sourceLabel})",
-                    detail = throwable.message ?: "Too many requests or bandwidth quota reached.",
+                    detail = detailText,
                     nextStep = "Wait a few minutes or lower connections in Settings, then tap Retry."
                 )
                 else -> FormattedDownloadError(
                     category = FailureCategory.RESOLVER_FAILED,
                     title = "Resolver failed (${throwable.sourceLabel})",
-                    detail = throwable.message ?: "Could not extract a downloadable link.",
-                    nextStep = "Verify the URL (and password if GoFile is protected), then tap Retry."
+                    detail = detailText,
+                    nextStep = if (throwable.sourceLabel == "yt-dlp") {
+                        "Verify the URL and network/proxy connection, then tap Retry."
+                    } else {
+                        "Verify the URL (and password if GoFile is protected), then tap Retry."
+                    }
                 )
             }
         }
@@ -140,10 +147,23 @@ object DownloadErrorFormatter {
             )
         }
 
+        val fallbackDetail = if (msg.isNotBlank() && !YtDlpEngine.isBareClassName(msg)) {
+            msg
+        } else {
+            val causeMsg = generateSequence(throwable.cause) { it.cause }
+                .take(6)
+                .mapNotNull { it.message?.trim()?.takeIf { m -> m.isNotBlank() && !YtDlpEngine.isBareClassName(m) } }
+                .firstOrNull()
+            val frame = throwable.stackTrace.firstOrNull()?.let {
+                " at ${it.className}.${it.methodName}:${it.lineNumber}"
+            }.orEmpty()
+            causeMsg ?: "${throwable::class.java.name}$frame"
+        }
+
         return FormattedDownloadError(
             category = FailureCategory.UNKNOWN,
             title = "Download interrupted",
-            detail = msg.ifBlank { throwable::class.simpleName ?: "Unexpected error" },
+            detail = fallbackDetail,
             nextStep = "Tap Retry to resume from the last saved chunk."
         )
     }

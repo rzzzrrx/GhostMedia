@@ -27,11 +27,17 @@ import com.ghostmedia.downloader.engine.protocol.DashParser
 import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
 import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
 import com.ghostmedia.downloader.engine.protocol.HlsParser
+import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
+import com.ghostmedia.downloader.engine.protocol.YtDlpUpdateStatus
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.MegaCrypto
+import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
 import com.ghostmedia.downloader.engine.resolver.toHex
 import com.ghostmedia.downloader.util.BatchUrlParser
 import com.ghostmedia.downloader.util.ClipboardLinkDetector
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import okhttp3.Headers
 import okhttp3.OkHttpClient
@@ -1629,6 +1635,194 @@ class EngineUnitTest {
             assertTrue(peakConcurrent.get() <= SegmentedDownloadEngine.AUTO_RATE_LIMITED_INITIAL_THREADS)
             assertTrue(tracker.isRateLimited(host))
             assertEquals(1, backoffs.size)
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `youtu be short links normalize to canonical youtube watch URLs`() {
+        assertEquals(
+            "https://www.youtube.com/watch?v=u_QS0sjg6YU",
+            YtDlpEngine.normalizeYouTubeUrl("https://youtu.be/u_QS0sjg6YU")
+        )
+        assertEquals(
+            "https://www.youtube.com/watch?v=u_QS0sjg6YU&t=42&si=abc123",
+            YtDlpEngine.normalizeYouTubeUrl("http://youtu.be/u_QS0sjg6YU?t=42&si=abc123")
+        )
+        assertEquals(
+            "https://www.youtube.com/watch?v=u_QS0sjg6YU&list=PL123#t=10",
+            YtDlpEngine.normalizeYouTubeUrl("https://www.youtu.be/u_QS0sjg6YU?list=PL123&feature=youtu.be#t=10")
+        )
+        assertEquals(
+            "https://www.youtube.com/watch?v=u_QS0sjg6YU",
+            YtDlpEngine.normalizeYouTubeUrl("https://www.youtube.com/watch?v=u_QS0sjg6YU")
+        )
+        assertEquals(
+            "https://youtu.be/",
+            YtDlpEngine.normalizeYouTubeUrl("https://youtu.be/")
+        )
+    }
+
+    @Test
+    fun `link resolver normalizes youtu be URL before invoking YtDlpEngine`() = runTest {
+        val mockYt = mockk<YtDlpEngine>()
+        val expectedUrl = "https://www.youtube.com/watch?v=u_QS0sjg6YU"
+        coEvery {
+            mockYt.inspect(
+                url = expectedUrl,
+                includePlaylist = false,
+                proxyUrl = null,
+                httpClientOverride = any()
+            )
+        } returns listOf(
+            ResolvedMedia(
+                originalUrl = expectedUrl,
+                directUrl = "https://rr1.googlevideo.com/videoplayback",
+                fileName = "vocaloid.mp4",
+                totalBytes = 123456L,
+                supportsRange = true,
+                mimeType = "video/mp4",
+                headers = emptyMap(),
+                sourceType = SourceType.YTDLP
+            )
+        )
+
+        val resolver = LinkResolver(OkHttpClient(), ytDlpEngine = mockYt)
+        val result = resolver.resolve("https://youtu.be/u_QS0sjg6YU")
+        assertEquals(1, result.size)
+        assertEquals(expectedUrl, result.first().originalUrl)
+        coVerify(exactly = 1) {
+            mockYt.inspect(
+                url = expectedUrl,
+                includePlaylist = false,
+                proxyUrl = null,
+                httpClientOverride = any()
+            )
+        }
+    }
+
+    @Test
+    fun `yt-dlp inspect JSON parser prefers direct HTTP mp4 and m4a over m3u8 manifest formats`() {
+        val sampleJson = """
+            {
+              "id": "u_QS0sjg6YU",
+              "title": "Vocaloid Live",
+              "ext": "webm",
+              "filesize_approx": 37562903,
+              "formats": [
+                {"format_id": "233", "ext": "mp4", "vcodec": "none", "protocol": "m3u8_native", "url": "https://manifest.googlevideo.com/a.m3u8"},
+                {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.473, "tbr": 129.473, "filesize": 38357899, "protocol": "https", "url": "https://rr1.googlevideo.com/audio140.m4a"},
+                {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 126.792, "tbr": 126.792, "filesize": 37562903, "protocol": "https", "url": "https://rr1.googlevideo.com/audio251.webm"},
+                {"format_id": "270", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 1080, "tbr": 4700.586, "protocol": "m3u8_native", "url": "https://manifest.googlevideo.com/1080.m3u8"},
+                {"format_id": "137", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 1080, "tbr": 2992.201, "filesize": 886427284, "protocol": "https", "url": "https://rr1.googlevideo.com/video137.mp4"}
+              ]
+            }
+        """.trimIndent().replace("\n", "")
+
+        val items = YtDlpEngine.parseInspectResponse(
+            jsonText = sampleJson,
+            requestedUrl = "https://www.youtube.com/watch?v=u_QS0sjg6YU",
+            includePlaylist = false
+        )
+        assertEquals(1, items.size)
+        val media = items.first()
+        assertEquals("Vocaloid Live.mp4", media.fileName)
+        assertEquals(886427284L + 38357899L, media.totalBytes)
+        assertEquals(2, media.availableQualities.size)
+        val bestVideo = media.availableQualities.first()
+        assertEquals("137", bestVideo.id)
+        assertEquals("https://rr1.googlevideo.com/video137.mp4", bestVideo.url)
+        assertEquals("https://rr1.googlevideo.com/audio140.m4a", bestVideo.audioUrl)
+    }
+
+    @Test
+    fun `yt-dlp error formatter extracts real errors and avoids bare obfuscated class names`() {
+        val stderr = """
+            WARNING: Your yt-dlp version (2025.11.12) is older than 90 days!
+            WARNING: [youtube] No supported JavaScript runtime could be found.
+            ERROR: [youtube] u_QS0sjg6YU: Sign in to confirm you are not a bot.
+        """.trimIndent()
+        val formatted = YtDlpEngine.formatYtDlpError(RuntimeException(stderr), "2026.11.23")
+        assertTrue(formatted.contains("2026.11.23"))
+        assertTrue(formatted.contains("ERROR: [youtube] u_QS0sjg6YU: Sign in to confirm you are not a bot."))
+        assertFalse(formatted.contains("WARNING:"))
+
+        // Obfuscated bare class name wrapper (e.g. G3.e) falls back to real class + stack frame instead of 'G3.e'
+        val obfuscatedMsgFormatted = YtDlpEngine.formatYtDlpError(RuntimeException("G3.e"), null)
+        assertFalse(obfuscatedMsgFormatted.endsWith("G3.e"))
+        assertTrue(obfuscatedMsgFormatted.contains("RuntimeException"))
+
+        // DownloadErrorFormatter surfaces LinkResolutionException detail cleanly
+        val lre = LinkResolutionException(
+            category = FailureCategory.RESOLVER_FAILED,
+            sourceLabel = "yt-dlp",
+            message = "yt-dlp (2026.11.23): ERROR: Video unavailable"
+        )
+        val uiMsg = DownloadErrorFormatter.format(lre).toDisplayMessage()
+        assertTrue(uiMsg.contains("ERROR: Video unavailable"))
+    }
+
+    @Test
+    fun `yt-dlp binary updater downloads latest release and skips when already up to date`() {
+        val fakeBinaryBytes = "#!/usr/bin/env python3\nprint('yt-dlp 2026.11.23')\n".repeat(10).toByteArray()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/releases/latest" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(
+                            """
+                            {
+                              "tag_name": "2026.11.23",
+                              "name": "yt-dlp 2026.11.23",
+                              "assets": [
+                                {"name": "SHA2-256SUMS", "browser_download_url": "${server.url("/dl/sums")}"},
+                                {"name": "yt-dlp", "browser_download_url": "${server.url("/dl/yt-dlp")}"}
+                              ]
+                            }
+                            """.trimIndent()
+                        )
+                    "/dl/yt-dlp" -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(Buffer().write(fakeBinaryBytes))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_ytdlp_upd").toFile()
+            val targetBin = File(tmpDir, "yt-dlp")
+            var savedTag: String? = null
+            var savedName: String? = null
+
+            val status1 = YtDlpEngine.updateYtDlpBinary(
+                httpClient = OkHttpClient(),
+                targetBinary = targetBin,
+                currentVersion = null,
+                releasesApiUrl = server.url("/releases/latest").toString(),
+                minBinaryBytes = 32L
+            ) { tag, name ->
+                savedTag = tag
+                savedName = name
+            }
+            assertEquals(YtDlpUpdateStatus.UPDATED, status1)
+            assertEquals("2026.11.23", savedTag)
+            assertEquals("yt-dlp 2026.11.23", savedName)
+            assertArrayEquals(fakeBinaryBytes, targetBin.readBytes())
+
+            val status2 = YtDlpEngine.updateYtDlpBinary(
+                httpClient = OkHttpClient(),
+                targetBinary = targetBin,
+                currentVersion = savedTag,
+                releasesApiUrl = server.url("/releases/latest").toString(),
+                minBinaryBytes = 32L
+            )
+            assertEquals(YtDlpUpdateStatus.ALREADY_UP_TO_DATE, status2)
             tmpDir.deleteRecursively()
         } finally {
             server.shutdown()

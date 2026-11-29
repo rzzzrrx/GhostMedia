@@ -79,9 +79,10 @@ class LinkResolver(
                     "yt-dlp extractor is not configured"
                 )
                 engine.inspect(
-                    url = trimmed,
+                    url = YtDlpEngine.normalizeYouTubeUrl(trimmed),
                     includePlaylist = includePlaylist,
-                    proxyUrl = proxyConfig?.toProxyUrl()
+                    proxyUrl = proxyConfig?.toProxyUrl(),
+                    httpClientOverride = activeClient
                 )
             }
             SourceType.DIRECT -> listOf(resolveDirect(trimmed, customHeaders, userAgent, activeClient))

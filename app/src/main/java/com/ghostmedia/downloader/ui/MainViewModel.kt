@@ -15,6 +15,7 @@ import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.data.model.TaskProxyMode
 import com.ghostmedia.downloader.data.settings.AppSettings
+import com.ghostmedia.downloader.engine.DownloadErrorFormatter
 import com.ghostmedia.downloader.engine.EnqueueOptions
 import com.ghostmedia.downloader.engine.StandaloneConversionState
 import com.ghostmedia.downloader.engine.network.ProxyUriParser
@@ -435,17 +436,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             result.onSuccess { items ->
                 val first = items.firstOrNull()
-                _addDialog.value = _addDialog.value.copy(
-                    isProbing = false,
-                    resolvedItems = items,
-                    editableFileName = first?.fileName ?: _addDialog.value.editableFileName,
-                    selectedQuality = first?.availableQualities?.firstOrNull()
-                )
+                _addDialog.update { current ->
+                    current.copy(
+                        isProbing = false,
+                        probeError = null,
+                        resolvedItems = items,
+                        editableFileName = first?.fileName ?: current.editableFileName,
+                        selectedQuality = first?.availableQualities?.firstOrNull()
+                    )
+                }
             }.onFailure { err ->
-                _addDialog.value = _addDialog.value.copy(
-                    isProbing = false,
-                    probeError = err.message ?: "Failed to inspect link"
-                )
+                _addDialog.update { current ->
+                    current.copy(
+                        isProbing = false,
+                        probeError = DownloadErrorFormatter.format(err).toDisplayMessage()
+                    )
+                }
             }
         }
     }
