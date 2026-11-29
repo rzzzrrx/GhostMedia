@@ -539,6 +539,19 @@ class LinkResolver(
             else -> DownloadCategory.OTHERS
         }
 
+        fun parseHeadersText(raw: String): Map<String, String> = buildMap {
+            raw.lineSequence().forEach { line ->
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    val key = line.substring(0, idx).trim()
+                    val value = line.substring(idx + 1).trim()
+                    if (key.isNotEmpty() && value.isNotEmpty()) {
+                        put(key, value)
+                    }
+                }
+            }
+        }
+
         private fun sha256Hex(input: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
             return digest.joinToString("") { "%02x".format(it) }

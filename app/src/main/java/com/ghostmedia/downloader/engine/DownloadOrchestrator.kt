@@ -204,6 +204,111 @@ class DownloadOrchestrator(
         }
     }
 
+    /**
+     * Replaces the URL (and optional headers) on a PAUSED or FAILED task, re-resolves it,
+     * preserves the same task ID, partial file path, and downloaded chunks, and resumes
+     * from the last saved byte offset. Works for DIRECT, Mega, and GoFile links.
+     */
+    fun updateTaskLink(
+        taskId: String,
+        newUrl: String,
+        customHeaders: Map<String, String> = emptyMap(),
+        password: String? = null
+    ) {
+        scope.launch {
+            val trimmedUrl = newUrl.trim()
+            if (trimmedUrl.isBlank()) return@launch
+
+            activeJobs.remove(taskId)?.cancelAndJoin()
+            val existing = dao.getById(taskId) ?: return@launch
+            if (existing.status != DownloadStatus.PAUSED && existing.status != DownloadStatus.FAILED) {
+                return@launch
+            }
+
+            val settings = settingsRepository.settings.first()
+            dao.update(
+                existing.copy(
+                    status = DownloadStatus.RESOLVING,
+                    errorMessage = null
+                )
+            )
+            ensureForegroundServiceRunning()
+
+            try {
+                val resolved = linkResolver.resolve(
+                    url = trimmedUrl,
+                    password = password,
+                    customHeaders = customHeaders,
+                    userAgent = settings.userAgent
+                ).first()
+
+                if (existing.totalBytes > 0L && resolved.totalBytes > 0L && existing.totalBytes != resolved.totalBytes) {
+                    dao.update(
+                        existing.copy(
+                            status = DownloadStatus.FAILED,
+                            errorMessage = "Link mismatch: new URL is ${MediaStoreHelper.formatBytes(resolved.totalBytes)}, " +
+                                "but saved file expects ${MediaStoreHelper.formatBytes(existing.totalBytes)}.\n" +
+                                "Next: Paste a mirror of the exact same file and tap Retry."
+                        )
+                    )
+                    return@launch
+                }
+
+                if (existing.downloadedBytes > 0L && !resolved.supportsRange) {
+                    dao.update(
+                        existing.copy(
+                            status = DownloadStatus.FAILED,
+                            errorMessage = "Resume unsupported: new URL server does not support HTTP Range requests.\n" +
+                                "Next: Use a link/mirror that supports resume to keep your saved chunks."
+                        )
+                    )
+                    return@launch
+                }
+
+                val mergedHeaders = buildMap {
+                    putAll(resolved.headers)
+                    putAll(customHeaders)
+                }
+                val category = LinkResolver.classifyCategory(resolved.fileName, resolved.mimeType)
+                val targetPath = existing.outputFilePath.ifBlank {
+                    uniqueFile(MediaStoreHelper.getAppDownloadDir(context, category), resolved.fileName).absolutePath
+                }
+                val resolvedName = if (existing.outputFilePath.isNotBlank()) {
+                    existing.fileName
+                } else {
+                    File(targetPath).name
+                }
+
+                dao.update(
+                    existing.copy(
+                        originalUrl = trimmedUrl,
+                        resolvedUrl = resolved.directUrl,
+                        headersJson = json.encodeToString(mergedHeaders),
+                        fileName = resolvedName,
+                        mimeType = resolved.mimeType ?: existing.mimeType,
+                        sourceType = resolved.sourceType,
+                        totalBytes = if (existing.totalBytes > 0L) existing.totalBytes else resolved.totalBytes,
+                        supportsRange = resolved.supportsRange,
+                        outputFilePath = targetPath,
+                        megaKeyHex = resolved.megaKeyHex,
+                        megaNonceHex = resolved.megaNonceHex,
+                        status = DownloadStatus.QUEUED,
+                        errorMessage = null
+                    )
+                )
+                scheduleNextQueuedTasks()
+            } catch (e: Exception) {
+                dao.update(
+                    existing.copy(
+                        status = DownloadStatus.FAILED,
+                        speedBytesPerSec = 0L,
+                        errorMessage = DownloadErrorFormatter.format(e).toDisplayMessage()
+                    )
+                )
+            }
+        }
+    }
+
     fun cancelAndDelete(taskId: String) {
         scope.launch {
             activeJobs.remove(taskId)?.cancel()

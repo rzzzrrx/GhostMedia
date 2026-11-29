@@ -540,4 +540,89 @@ class EngineUnitTest {
         val notFoundMsg = DownloadErrorFormatter.format(ChunkHttpException(404, null, "HTTP 404")).toDisplayMessage()
         assertTrue(notFoundMsg.contains("File not found"))
     }
+
+    @Test
+    fun `mid-download link update switches direct URL and headers while resuming only remaining chunks`() = runTest {
+        val payload = ByteArray(1024 * 1024) { ((it * 37) and 0xFF).toByte() }
+        val server1 = MockWebServer()
+        val server2 = MockWebServer()
+
+        server1.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val parts = request.getHeader("Range")!!.removePrefix("bytes=").split("-")
+                val start = parts[0].toInt()
+                val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                if (start >= 512 * 1024) {
+                    return MockResponse().setResponseCode(403)
+                }
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+            }
+        }
+
+        val server2Requests = mutableListOf<Pair<Int, String?>>()
+        server2.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val parts = request.getHeader("Range")!!.removePrefix("bytes=").split("-")
+                val start = parts[0].toInt()
+                val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                synchronized(server2Requests) {
+                    server2Requests.add(start to request.getHeader("Authorization"))
+                }
+                if (request.getHeader("Authorization") != "Bearer new-mirror-token") {
+                    return MockResponse().setResponseCode(401)
+                }
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+            }
+        }
+
+        server1.start()
+        server2.start()
+
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_update_link_test").toFile()
+            val outFile = File(tmpDir, "movie.mp4")
+            val engine = SegmentedDownloadEngine(OkHttpClient()) {}
+            var savedChunks: List<ChunkSegment> = emptyList()
+
+            val firstRun = runCatching {
+                engine.download(
+                    directUrl = server1.url("/old-mirror.mp4").toString(),
+                    headers = emptyMap(),
+                    outputFile = outFile,
+                    totalBytes = payload.size.toLong(),
+                    supportsRange = true,
+                    threadCount = 2,
+                    existingChunks = emptyList()
+                ) { snap -> savedChunks = snap.chunks }
+            }
+            assertTrue(firstRun.isFailure)
+            assertTrue(savedChunks.any { it.startByte == 0L && it.isComplete })
+
+            val parsedHeaders = LinkResolver.parseHeadersText("Authorization: Bearer new-mirror-token\nReferer: https://mirror.example/")
+            assertEquals("Bearer new-mirror-token", parsedHeaders["Authorization"])
+
+            // Continue on server2 with updated URL & headers, reusing exact same file and chunks
+            engine.download(
+                directUrl = server2.url("/new-mirror.mp4").toString(),
+                headers = parsedHeaders,
+                outputFile = outFile,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = 2,
+                existingChunks = savedChunks
+            ) {}
+
+            assertTrue(server2Requests.isNotEmpty())
+            assertTrue(server2Requests.all { it.first >= 512 * 1024 && it.second == "Bearer new-mirror-token" })
+            assertArrayEquals(payload, outFile.readBytes())
+            tmpDir.deleteRecursively()
+        } finally {
+            server1.shutdown()
+            server2.shutdown()
+        }
+    }
 }

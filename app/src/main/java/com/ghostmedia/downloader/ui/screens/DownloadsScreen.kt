@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -40,6 +41,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -82,12 +84,14 @@ fun DownloadsScreen(
     tasks: List<DownloadTaskEntity>,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
+    onUpdateLink: (taskId: String, newUrl: String, headersText: String, password: String?) -> Unit,
     onDelete: (String) -> Unit,
     onClearFinished: () -> Unit,
     onConvertNow: (taskId: String, format: AudioFormat, bitrateKbps: Int, deleteVideo: Boolean) -> Unit
 ) {
     var filter by remember { mutableStateOf(DownloadFilter.ALL) }
     var convertModalTask by remember { mutableStateOf<DownloadTaskEntity?>(null) }
+    var updateLinkModalTask by remember { mutableStateOf<DownloadTaskEntity?>(null) }
 
     val filtered = remember(tasks, filter) {
         when (filter) {
@@ -200,6 +204,7 @@ fun DownloadsScreen(
                         task = task,
                         onPause = { onPause(task.id) },
                         onResume = { onResume(task.id) },
+                        onOpenUpdateLinkModal = { updateLinkModalTask = task },
                         onDelete = { onDelete(task.id) },
                         onOpenConvertModal = { convertModalTask = task }
                     )
@@ -219,6 +224,17 @@ fun DownloadsScreen(
             }
         )
     }
+
+    updateLinkModalTask?.let { target ->
+        UpdateLinkDialog(
+            task = target,
+            onDismiss = { updateLinkModalTask = null },
+            onSubmit = { newUrl, headersText, password ->
+                onUpdateLink(target.id, newUrl, headersText, password)
+                updateLinkModalTask = null
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -227,6 +243,7 @@ private fun DownloadTaskCard(
     task: DownloadTaskEntity,
     onPause: () -> Unit,
     onResume: () -> Unit,
+    onOpenUpdateLinkModal: () -> Unit,
     onDelete: () -> Unit,
     onOpenConvertModal: () -> Unit
 ) {
@@ -408,6 +425,21 @@ private fun DownloadTaskCard(
                 )
             }
 
+            if (task.status == DownloadStatus.PAUSED || task.status == DownloadStatus.FAILED) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    AssistChip(
+                        onClick = onOpenUpdateLinkModal,
+                        leadingIcon = {
+                            Icon(Icons.Default.Link, null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("Update link") }
+                    )
+                }
+            }
+
             // Action row when download finished
             if (task.status == DownloadStatus.COMPLETED) {
                 FlowRow(
@@ -537,6 +569,74 @@ private fun QuickConvertDialog(
         confirmButton = {
             Button(onClick = { onConvert(format, bitrate, deleteVideo) }) {
                 Text("Convert")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun UpdateLinkDialog(
+    task: DownloadTaskEntity,
+    onDismiss: () -> Unit,
+    onSubmit: (newUrl: String, headersText: String, password: String?) -> Unit
+) {
+    var newUrl by remember { mutableStateOf(task.originalUrl) }
+    val initialHeaders = remember(task.headersJson) {
+        runCatching {
+            Json.decodeFromString<Map<String, String>>(task.headersJson)
+                .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+                .entries.joinToString("\n") { "${it.key}: ${it.value}" }
+        }.getOrDefault("")
+    }
+    var headersText by remember { mutableStateOf(initialHeaders) }
+    var password by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Update Download Link") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "${task.fileName} (${MediaStoreHelper.formatBytes(task.downloadedBytes)} saved — keeps all downloaded chunks)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = newUrl,
+                    onValueChange = { newUrl = it },
+                    label = { Text("New URL (Direct, Mega, or GoFile)") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = headersText,
+                    onValueChange = { headersText = it },
+                    label = { Text("Optional headers (Key: Value per line)") },
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (newUrl.contains("gofile.io", ignoreCase = true)) {
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("GoFile Password (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmit(newUrl, headersText, password.takeIf { it.isNotBlank() }) },
+                enabled = newUrl.isNotBlank()
+            ) {
+                Text("Update & Resume")
             }
         },
         dismissButton = {

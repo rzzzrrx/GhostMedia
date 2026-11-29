@@ -11,6 +11,7 @@ import com.ghostmedia.downloader.data.model.MediaProbeInfo
 import com.ghostmedia.downloader.data.settings.AppSettings
 import com.ghostmedia.downloader.engine.EnqueueOptions
 import com.ghostmedia.downloader.engine.StandaloneConversionState
+import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
 import com.ghostmedia.downloader.util.MediaStoreHelper
 import kotlinx.coroutines.Dispatchers
@@ -182,6 +183,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun pauseDownload(id: String) = orchestrator.pauseDownload(id)
     fun resumeDownload(id: String) = orchestrator.resumeDownload(id)
+    fun updateTaskLink(id: String, newUrl: String, headersText: String, password: String?) {
+        orchestrator.updateTaskLink(
+            taskId = id,
+            newUrl = newUrl,
+            customHeaders = LinkResolver.parseHeadersText(headersText),
+            password = password?.takeIf { it.isNotBlank() }
+        )
+    }
     fun deleteDownload(id: String) = orchestrator.cancelAndDelete(id)
     fun clearFinished() = orchestrator.clearFinished()
 

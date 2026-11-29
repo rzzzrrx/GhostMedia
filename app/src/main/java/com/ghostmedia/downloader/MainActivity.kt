@@ -128,6 +128,7 @@ class MainActivity : ComponentActivity() {
                                 tasks = downloads,
                                 onPause = viewModel::pauseDownload,
                                 onResume = viewModel::resumeDownload,
+                                onUpdateLink = viewModel::updateTaskLink,
                                 onDelete = viewModel::deleteDownload,
                                 onClearFinished = viewModel::clearFinished,
                                 onConvertNow = viewModel::convertTaskNow
