@@ -376,7 +376,7 @@ private fun DownloadItemCard(
         0f
     }
     val percentInt = (progress * 100).toInt()
-    val isDownloading = task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.RESOLVING || task.status == DownloadStatus.MERGING
+    val isDownloading = task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.RESOLVING
     val isPaused = task.status == DownloadStatus.PAUSED
     val isFailed = task.status == DownloadStatus.FAILED
     val isCompleted = task.status == DownloadStatus.COMPLETED
@@ -396,7 +396,7 @@ private fun DownloadItemCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = isCompleted && task.outputFilePath.isNotBlank()) {
-                MediaStoreHelper.openFile(context, File(task.outputFilePath))
+                MediaStoreHelper.openFileWithExternalApp(context, File(task.outputFilePath), task.mimeType)
             }
     ) {
         Column(
@@ -571,7 +571,7 @@ private fun DownloadItemCard(
                         }
                     } else if (isCompleted && task.outputFilePath.isNotBlank()) {
                         IconButton(
-                            onClick = { MediaStoreHelper.openFile(context, File(task.outputFilePath)) },
+                            onClick = { MediaStoreHelper.openFileWithExternalApp(context, File(task.outputFilePath), task.mimeType) },
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(CircleShape)
