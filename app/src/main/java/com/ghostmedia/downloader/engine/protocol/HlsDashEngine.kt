@@ -655,8 +655,24 @@ class HlsDashDownloader(
 
             val audioTrack = plan.audio
             if (audioTrack != null) {
+                val videoBytesActual = videoOut.length().coerceAtLeast(0L)
                 val audioOut = File(tempDir, "audio_track.m4a")
-                downloadDashTrack(activeClient, audioTrack, headers, audioOut, threadCount, speedLimitKbPerSec) {}
+                downloadDashTrack(activeClient, audioTrack, headers, audioOut, threadCount, speedLimitKbPerSec) { audioSnap ->
+                    val combinedDownloaded = videoBytesActual + audioSnap.downloadedBytes
+                    val combinedTotal = if (audioSnap.totalBytes > 0L) {
+                        videoBytesActual + audioSnap.totalBytes
+                    } else {
+                        combinedDownloaded
+                    }
+                    onProgress(
+                        DownloadProgressSnapshot(
+                            downloadedBytes = combinedDownloaded,
+                            totalBytes = combinedTotal.coerceAtLeast(combinedDownloaded),
+                            speedBytesPerSec = audioSnap.speedBytesPerSec,
+                            chunks = audioSnap.chunks
+                        )
+                    )
+                }
                 val session = FFmpegKit.executeWithArguments(
                     arrayOf(
                         "-y",

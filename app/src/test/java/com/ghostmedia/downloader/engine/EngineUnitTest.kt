@@ -28,6 +28,7 @@ import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
 import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
 import com.ghostmedia.downloader.engine.protocol.HlsParser
 import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
+import com.ghostmedia.downloader.engine.protocol.YtDlpExecResult
 import com.ghostmedia.downloader.engine.protocol.YtDlpUpdateStatus
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.MegaCrypto
@@ -73,6 +74,7 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -1823,6 +1825,188 @@ class EngineUnitTest {
                 minBinaryBytes = 32L
             )
             assertEquals(YtDlpUpdateStatus.ALREADY_UP_TO_DATE, status2)
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `yt-dlp single-video inspect strips playlist params, builds compact options, and caches within TTL`() = runTest {
+        assertEquals(
+            "https://www.youtube.com/watch?v=u_QS0sjg6YU&t=42",
+            YtDlpEngine.stripPlaylistParamsForSingleVideo(
+                "https://www.youtube.com/watch?v=u_QS0sjg6YU&list=PL123&index=4&start_radio=1&t=42"
+            )
+        )
+        assertEquals(
+            "https://www.youtube.com/playlist?list=PL123",
+            YtDlpEngine.stripPlaylistParamsForSingleVideo("https://www.youtube.com/playlist?list=PL123")
+        )
+
+        val singleOpts = YtDlpEngine.buildInspectOptionPairs(
+            effectiveUrl = "https://www.youtube.com/watch?v=u_QS0sjg6YU",
+            includePlaylist = false,
+            proxyUrl = null,
+            useCompactPrint = true
+        )
+        assertTrue(singleOpts.any { it.first == "--no-playlist" })
+        assertTrue(singleOpts.any { it.first == "--playlist-items" && it.second == "1" })
+        assertTrue(singleOpts.any { it.first == "--print" })
+        assertFalse(singleOpts.any { it.first == "--dump-single-json" })
+        assertTrue(singleOpts.any { it.first == "--extractor-args" && it.second?.contains("player_skip=initial_data") == true })
+
+        val playlistOpts = YtDlpEngine.buildInspectOptionPairs(
+            effectiveUrl = "https://www.youtube.com/playlist?list=PL123",
+            includePlaylist = true,
+            proxyUrl = "socks5://127.0.0.1:1080",
+            useCompactPrint = false
+        )
+        assertTrue(playlistOpts.any { it.first == "--yes-playlist" })
+        assertTrue(playlistOpts.any { it.first == "--dump-single-json" })
+        assertTrue(playlistOpts.any { it.first == "--proxy" && it.second == "socks5://127.0.0.1:1080" })
+
+        val nowMs = AtomicLong(1_000_000L)
+        val execCalls = AtomicInteger(0)
+        val compactJson = """
+            {
+              "title": "Fast Video",
+              "ext": "mp4",
+              "formats": [
+                {"format_id": "22", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a.40.2", "width": 1280, "height": 720, "tbr": 1500.0, "filesize": 64840000, "protocol": "https", "url": "https://cdn.example.com/720.mp4"}
+              ]
+            }
+        """.trimIndent().replace("\n", "")
+
+        val engine = YtDlpEngine(
+            context = mockk<android.content.Context>(relaxed = true),
+            httpClient = OkHttpClient(),
+            segmentedEngine = SegmentedDownloadEngine(OkHttpClient()),
+            cacheTtlMs = 300_000L,
+            clockMs = { nowMs.get() },
+            inspectExecutor = {
+                execCalls.incrementAndGet()
+                YtDlpExecResult(out = compactJson, err = "", exitCode = 0)
+            }
+        )
+
+        val first = engine.inspect("https://youtu.be/u_QS0sjg6YU?list=PL999", includePlaylist = false)
+        assertEquals(1, execCalls.get())
+        assertEquals("Fast Video.mp4", first.first().fileName)
+        assertEquals(64840000L, first.first().availableQualities.first().estimatedSizeBytes)
+
+        // Same canonical single video URL within TTL returns cached result immediately
+        val second = engine.inspect("https://www.youtube.com/watch?v=u_QS0sjg6YU", includePlaylist = false)
+        assertEquals(1, execCalls.get())
+        assertEquals(first, second)
+
+        // Enabling playlist toggle bypasses single-video cache entry
+        engine.inspect("https://www.youtube.com/watch?v=u_QS0sjg6YU&list=PL999", includePlaylist = true)
+        assertEquals(2, execCalls.get())
+
+        // Advancing past TTL triggers fresh extraction
+        nowMs.addAndGet(300_001L)
+        engine.inspect("https://www.youtube.com/watch?v=u_QS0sjg6YU", includePlaylist = false)
+        assertEquals(3, execCalls.get())
+    }
+
+    @Test
+    fun `yt-dlp progress line parser extracts real bytes and speed`() {
+        val approxLine = "[download]  53.4% of ~ 115.83MiB at    4.25MiB/s ETA 00:12"
+        val parsedApprox = YtDlpEngine.parseYtDlpProgressLine(approxLine)
+        assertNotNull(parsedApprox)
+        val expectedTotal = (115.83 * 1024.0 * 1024.0).toLong()
+        assertEquals(expectedTotal, parsedApprox!!.totalBytes)
+        assertEquals((expectedTotal * 0.534).toLong(), parsedApprox.downloadedBytes)
+        assertEquals((4.25 * 1024.0 * 1024.0).toLong(), parsedApprox.speedBytesPerSec)
+
+        val completeLine = "[download] 100% of   61.84MiB in 00:15 at  4.12MiB/s"
+        val parsedDone = YtDlpEngine.parseYtDlpProgressLine(completeLine)
+        assertNotNull(parsedDone)
+        assertEquals(parsedDone!!.totalBytes, parsedDone.downloadedBytes)
+        assertTrue(parsedDone.speedBytesPerSec > 0L)
+
+        assertNull(YtDlpEngine.parseYtDlpProgressLine("[youtube] Extracting URL"))
+    }
+
+    @Test
+    fun `yt-dlp cached direct download matches final finished file size`() = runTest {
+        val payload = ByteArray(256 * 1024) { ((it * 11) and 0xFF).toByte() }
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val rangeHeader = request.getHeader("Range")
+                if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                    val parts = rangeHeader.removePrefix("bytes=").split("-")
+                    val start = parts[0].toInt()
+                    val end = (parts[1].toIntOrNull() ?: payload.lastIndex).coerceAtMost(payload.lastIndex)
+                    val slice = payload.copyOfRange(start, end + 1)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                        .setBody(Buffer().write(slice))
+                }
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Length", payload.size.toString())
+                    .setBody(Buffer().write(payload))
+            }
+        }
+        server.start()
+
+        try {
+            val streamUrl = server.url("/video720.mp4").toString()
+            val execCalls = AtomicInteger(0)
+            // Deliberately advertise an inflated estimate (2x) in inspect JSON to verify final snapshot uses real file size
+            val inflatedEstimate = payload.size.toLong() * 2L
+            val inspectJson = """
+                {
+                  "title": "Sample Clip",
+                  "ext": "mp4",
+                  "formats": [
+                    {"format_id": "22", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a.40.2", "width": 1280, "height": 720, "tbr": 1500.0, "filesize": $inflatedEstimate, "protocol": "https", "url": "$streamUrl"}
+                  ]
+                }
+            """.trimIndent().replace("\n", "")
+
+            val client = OkHttpClient()
+            val engine = YtDlpEngine(
+                context = mockk<android.content.Context>(relaxed = true),
+                httpClient = client,
+                segmentedEngine = SegmentedDownloadEngine(client),
+                inspectExecutor = {
+                    execCalls.incrementAndGet()
+                    YtDlpExecResult(out = inspectJson, err = "", exitCode = 0)
+                }
+            )
+
+            val resolved = engine.inspect("https://youtu.be/abc123")
+            assertEquals(1, resolved.size)
+            assertEquals(inflatedEstimate, resolved.first().totalBytes)
+
+            val tmpDir = Files.createTempDirectory("ghost_yt_dl_size").toFile()
+            val outFile = File(tmpDir, "Sample Clip.mp4")
+            val snapshots = mutableListOf<DownloadProgressSnapshot>()
+
+            engine.download(
+                originalUrl = "https://youtu.be/abc123",
+                outputFile = outFile,
+                threadCount = 2,
+                selectedFormatId = "22",
+                downloadSubtitles = false,
+                downloadPlaylist = false,
+                speedLimitKbPerSec = 0,
+                knownTotalBytes = inflatedEstimate
+            ) { snap ->
+                synchronized(snapshots) { snapshots.add(snap) }
+            }
+
+            // Cached inspect entry reused by download() without re-running yt-dlp
+            assertEquals(1, execCalls.get())
+            assertArrayEquals(payload, outFile.readBytes())
+            val lastSnap = snapshots.last()
+            assertEquals(payload.size.toLong(), lastSnap.downloadedBytes)
+            assertEquals(payload.size.toLong(), lastSnap.totalBytes)
             tmpDir.deleteRecursively()
         } finally {
             server.shutdown()

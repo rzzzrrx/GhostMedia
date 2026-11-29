@@ -22,7 +22,8 @@ data class StreamQualityOption(
     val bandwidthBps: Long = 0L,
     val width: Int = 0,
     val height: Int = 0,
-    val extension: String = "mp4"
+    val extension: String = "mp4",
+    val estimatedSizeBytes: Long = -1L
 )
 
 @Serializable

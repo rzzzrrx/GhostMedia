@@ -243,6 +243,14 @@ class DownloadOrchestrator(
                 } else {
                     media.directUrl
                 }
+                val selectedQualitySize = if (idx == 0 && !options.protocolConfig.selectedQualityId.isNullOrBlank()) {
+                    media.availableQualities
+                        .firstOrNull { it.id == options.protocolConfig.selectedQualityId }
+                        ?.estimatedSizeBytes
+                        ?.takeIf { it > 0L }
+                } else {
+                    null
+                }
 
                 val entity = DownloadTaskEntity(
                     id = id,
@@ -252,7 +260,7 @@ class DownloadOrchestrator(
                     fileName = outputFile.name,
                     mimeType = media.mimeType,
                     sourceType = media.sourceType,
-                    totalBytes = media.totalBytes,
+                    totalBytes = selectedQualitySize ?: media.totalBytes,
                     supportsRange = media.supportsRange,
                     threadCount = options.threadCount,
                     status = if (options.startPaused) DownloadStatus.PAUSED else DownloadStatus.QUEUED,
@@ -304,6 +312,9 @@ class DownloadOrchestrator(
                     (err.contains("expired", ignoreCase = true) ||
                         err.contains("HTTP 403") ||
                         err.contains("HTTP 410"))
+                if (shouldRefreshLink && task.sourceType == SourceType.YTDLP) {
+                    ytDlpEngine?.invalidateCache(task.originalUrl)
+                }
                 dao.update(
                     task.copy(
                         status = DownloadStatus.QUEUED,
@@ -616,11 +627,12 @@ class DownloadOrchestrator(
                 val now = System.currentTimeMillis()
                 val isFinal = (snapshot.totalBytes > 0L && snapshot.downloadedBytes >= snapshot.totalBytes) ||
                     snapshot.speedBytesPerSec == 0L
-                if (isFinal || now - lastDbFlushMs >= 650L) {
+                if (isFinal || now - lastDbFlushMs >= 400L) {
                     lastDbFlushMs = now
                     dao.updateProgress(
                         id = taskId,
                         downloadedBytes = snapshot.downloadedBytes,
+                        totalBytes = snapshot.totalBytes,
                         speedBytesPerSec = snapshot.speedBytesPerSec,
                         chunksJson = json.encodeToString(snapshot.chunks)
                     )
@@ -676,6 +688,7 @@ class DownloadOrchestrator(
                         speedLimitKbPerSec = settings.speedLimitKbPerSec,
                         proxyUrl = effectiveProxy.toProxyUrl(),
                         httpClientOverride = clientOverride,
+                        knownTotalBytes = currentTask.totalBytes,
                         onProgress = onProgressSnapshot
                     )
                 }
@@ -721,8 +734,22 @@ class DownloadOrchestrator(
                 verificationNote = "Verified ${verification.algorithm.label}: ${verification.actual.take(12)}..."
             }
 
+            // Reconcile downloadedBytes & totalBytes with the actual finished file on disk before export/conversion
+            val actualFileSize = targetFile.takeIf { it.exists() && it.length() > 0L }?.length()
+            var latest = dao.getById(taskId) ?: currentTask
+            if (actualFileSize != null && (latest.downloadedBytes != actualFileSize || latest.totalBytes != actualFileSize)) {
+                val reconciledChunksJson = json.encodeToString(
+                    listOf(ChunkSegment(0, 0L, (actualFileSize - 1L).coerceAtLeast(0L), actualFileSize, active = false))
+                )
+                latest = latest.copy(
+                    downloadedBytes = actualFileSize,
+                    totalBytes = actualFileSize,
+                    chunksJson = reconciledChunksJson
+                )
+                dao.update(latest)
+            }
+
             // Export video/file to custom folder if chosen, otherwise public MediaStore Downloads/GhostMedia/{Videos,Musics,Others}
-            val latest = dao.getById(taskId) ?: currentTask
             val category = LinkResolver.classifyCategory(latest.fileName, latest.mimeType)
             val latestProtocolConfig = runCatching {
                 json.decodeFromString<ProtocolDownloadConfig>(latest.protocolMetadataJson)

@@ -30,6 +30,7 @@ interface DownloadDao {
         """
         UPDATE downloads
         SET downloadedBytes = :downloadedBytes,
+            totalBytes = CASE WHEN :totalBytes > 0 THEN :totalBytes ELSE totalBytes END,
             speedBytesPerSec = :speedBytesPerSec,
             chunksJson = :chunksJson
         WHERE id = :id
@@ -38,6 +39,7 @@ interface DownloadDao {
     suspend fun updateProgress(
         id: String,
         downloadedBytes: Long,
+        totalBytes: Long,
         speedBytesPerSec: Long,
         chunksJson: String
     )

@@ -370,10 +370,34 @@ private fun DownloadItemCard(
     onEditLink: () -> Unit
 ) {
     val context = LocalContext.current
-    val progress = if (task.totalBytes > 0L) {
-        (task.downloadedBytes.toFloat() / task.totalBytes.toFloat()).coerceIn(0f, 1f)
-    } else if (task.status == DownloadStatus.COMPLETED) {
+    val isCompleted = task.status == DownloadStatus.COMPLETED
+    val resolvedCompletedBytes = remember(task.id, task.status, task.outputFilePath, task.downloadedBytes, task.totalBytes) {
+        if (!isCompleted) {
+            null
+        } else if (task.downloadedBytes > 0L && task.downloadedBytes == task.totalBytes) {
+            task.downloadedBytes
+        } else if (task.outputFilePath.isNotBlank()) {
+            File(task.outputFilePath).takeIf { it.exists() && it.length() > 0L }?.length()
+                ?: task.downloadedBytes.takeIf { it > 0L }
+                ?: task.totalBytes.takeIf { it > 0L }
+        } else {
+            task.downloadedBytes.takeIf { it > 0L } ?: task.totalBytes.takeIf { it > 0L }
+        }
+    }
+    val displayDownloaded = if (isCompleted && resolvedCompletedBytes != null) {
+        resolvedCompletedBytes
+    } else {
+        task.downloadedBytes
+    }
+    val displayTotal = if (isCompleted && resolvedCompletedBytes != null) {
+        resolvedCompletedBytes
+    } else {
+        task.totalBytes
+    }
+    val progress = if (isCompleted) {
         1f
+    } else if (displayTotal > 0L) {
+        (displayDownloaded.toFloat() / displayTotal.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
     }
@@ -381,7 +405,6 @@ private fun DownloadItemCard(
     val isDownloading = task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.RESOLVING
     val isPaused = task.status == DownloadStatus.PAUSED
     val isFailed = task.status == DownloadStatus.FAILED
-    val isCompleted = task.status == DownloadStatus.COMPLETED
 
     val fileIcon = remember(task.fileName) {
         val lower = task.fileName.lowercase()
@@ -439,10 +462,10 @@ private fun DownloadItemCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val sizeText = if (task.totalBytes > 0L) {
-                        "${MediaStoreHelper.formatBytes(task.downloadedBytes)} / ${MediaStoreHelper.formatBytes(task.totalBytes)}"
+                    val sizeText = if (displayTotal > 0L) {
+                        "${MediaStoreHelper.formatBytes(displayDownloaded)} / ${MediaStoreHelper.formatBytes(displayTotal)}"
                     } else {
-                        MediaStoreHelper.formatBytes(task.downloadedBytes)
+                        MediaStoreHelper.formatBytes(displayDownloaded)
                     }
                     Text(
                         text = sizeText,
@@ -471,7 +494,13 @@ private fun DownloadItemCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (isDownloading) "${formatSpeedMb(task.speedBytesPerSec)} MB/s" else if (isFailed) (task.errorMessage ?: "Failed") else "0.0 MB/s",
+                        text = when {
+                            task.status == DownloadStatus.RESOLVING -> "Resolving..."
+                            task.status == DownloadStatus.CONVERTING -> task.conversionMessage ?: "Converting..."
+                            task.status == DownloadStatus.DOWNLOADING -> "${formatSpeedMb(task.speedBytesPerSec)} MB/s"
+                            isFailed -> task.errorMessage ?: "Failed"
+                            else -> "0.0 MB/s"
+                        },
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
                         color = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,

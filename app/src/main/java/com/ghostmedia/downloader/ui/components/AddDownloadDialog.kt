@@ -229,11 +229,13 @@ fun AddDownloadDialog(
 
                         if (state.resolvedItems.isNotEmpty()) {
                             val first = state.resolvedItems.first()
+                            val displayBytes = state.selectedQuality?.estimatedSizeBytes?.takeIf { it > 0L }
+                                ?: first.totalBytes
                             AssistChip(
                                 onClick = {},
                                 label = {
                                     Text(
-                                        "${first.sourceType.name} • ${MediaStoreHelper.formatBytes(first.totalBytes)}"
+                                        "${first.sourceType.name} • ${MediaStoreHelper.formatBytes(displayBytes)}"
                                     )
                                 }
                             )

@@ -8,6 +8,7 @@ import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.engine.FailureCategory
 import com.ghostmedia.downloader.engine.LinkResolutionException
+import com.ghostmedia.downloader.engine.download.ChunkHttpException
 import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
@@ -15,7 +16,10 @@ import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -37,6 +41,36 @@ import java.io.IOException
 import java.net.URI
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.concurrent.ConcurrentHashMap
+
+internal data class YtDlpExecResult(
+    val out: String,
+    val err: String,
+    val exitCode: Int
+)
+
+internal data class ParsedYtDlpProgress(
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val speedBytesPerSec: Long
+)
+
+private data class StreamProbeResult(
+    val totalBytes: Long,
+    val supportsRange: Boolean
+)
+
+private data class InspectCacheKey(
+    val requestUrl: String,
+    val includePlaylist: Boolean,
+    val proxyUrl: String
+)
+
+private data class CachedInspectEntry(
+    val mediaList: List<ResolvedMedia>,
+    val parsedEntry: ParsedYtEntry?,
+    val cachedAtMs: Long
+)
 
 internal data class ParsedYtFormat(
     val formatId: String?,
@@ -91,10 +125,15 @@ internal enum class YtDlpUpdateStatus {
 class YtDlpEngine(
     private val context: Context,
     private val httpClient: OkHttpClient,
-    private val segmentedEngine: SegmentedDownloadEngine
+    private val segmentedEngine: SegmentedDownloadEngine,
+    private val cacheTtlMs: Long = DEFAULT_INSPECT_CACHE_TTL_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val inspectExecutor: ((YoutubeDLRequest) -> YtDlpExecResult)? = null
 ) {
     private val initMutex = Mutex()
     private val updateMutex = Mutex()
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inspectCache = ConcurrentHashMap<InspectCacheKey, CachedInspectEntry>()
 
     @Volatile
     private var initialized = false
@@ -106,6 +145,10 @@ class YtDlpEngine(
     private var updatedThisSession = false
 
     suspend fun ensureInitialized(httpClientOverride: OkHttpClient? = null) {
+        if (inspectExecutor != null) {
+            initialized = true
+            return
+        }
         if (!initialized) {
             initMutex.withLock {
                 if (!initialized) {
@@ -116,25 +159,51 @@ class YtDlpEngine(
                 }
             }
         }
-        maybeUpdateYtDlp(httpClientOverride = httpClientOverride, force = false)
+        val appContext = context.applicationContext
+        val currentVersion = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
+        val binaryReady = !currentVersion.isNullOrBlank() && ytdlpBinaryFile(appContext).exists()
+        if (binaryReady) {
+            // Run periodic 24h update check in the background so inspect() never stalls on GitHub API
+            val lastCheck = readLastUpdateCheckMs(appContext)
+            if (clockMs() - lastCheck >= UPDATE_CHECK_INTERVAL_MS) {
+                backgroundScope.launch {
+                    maybeUpdateYtDlp(httpClientOverride = httpClientOverride, force = false)
+                }
+            }
+        } else {
+            maybeUpdateYtDlp(httpClientOverride = httpClientOverride, force = false)
+        }
+    }
+
+    private fun readLastUpdateCheckMs(appContext: Context): Long {
+        if (lastUpdateCheckMs > 0L) return lastUpdateCheckMs
+        val persisted = runCatching {
+            appContext.getSharedPreferences(YTDLP_SHARED_PREFS, Context.MODE_PRIVATE)
+                .getLong(PREF_LAST_UPDATE_CHECK_MS, 0L)
+        }.getOrDefault(0L)
+        if (persisted > 0L) lastUpdateCheckMs = persisted
+        return persisted
     }
 
     private suspend fun maybeUpdateYtDlp(
         httpClientOverride: OkHttpClient? = null,
         force: Boolean = false
     ): Boolean = updateMutex.withLock {
-        val now = System.currentTimeMillis()
+        if (inspectExecutor != null) return@withLock false
+        val now = clockMs()
         val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(YTDLP_SHARED_PREFS, Context.MODE_PRIVATE)
         val currentVersion = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
+        val lastCheck = readLastUpdateCheckMs(appContext)
         val shouldCheck = force ||
             currentVersion.isNullOrBlank() ||
-            (now - lastUpdateCheckMs >= UPDATE_CHECK_INTERVAL_MS)
+            (now - lastCheck >= UPDATE_CHECK_INTERVAL_MS)
         if (!shouldCheck) return@withLock false
 
         lastUpdateCheckMs = now
+        prefs.edit().putLong(PREF_LAST_UPDATE_CHECK_MS, now).apply()
         val client = httpClientOverride ?: httpClient
         val binaryFile = ytdlpBinaryFile(appContext)
-        val prefs = appContext.getSharedPreferences(YTDLP_SHARED_PREFS, Context.MODE_PRIVATE)
         return@withLock runCatching {
             val status = updateYtDlpBinary(
                 httpClient = client,
@@ -154,6 +223,57 @@ class YtDlpEngine(
         }.getOrDefault(false)
     }
 
+    fun invalidateCache(url: String? = null) {
+        if (url.isNullOrBlank()) {
+            inspectCache.clear()
+            return
+        }
+        val normalized = normalizeYouTubeUrl(url)
+        val stripped = stripPlaylistParamsForSingleVideo(normalized)
+        inspectCache.keys.removeIf { key ->
+            key.requestUrl == normalized || key.requestUrl == stripped
+        }
+    }
+
+    private fun getCachedEntry(
+        requestUrl: String,
+        includePlaylist: Boolean,
+        proxyUrl: String?
+    ): CachedInspectEntry? {
+        if (cacheTtlMs <= 0L) return null
+        val key = InspectCacheKey(requestUrl, includePlaylist, proxyUrl.orEmpty())
+        val entry = inspectCache[key] ?: return null
+        if (clockMs() - entry.cachedAtMs >= cacheTtlMs) {
+            inspectCache.remove(key, entry)
+            return null
+        }
+        return entry
+    }
+
+    private fun putCachedEntry(
+        requestUrl: String,
+        includePlaylist: Boolean,
+        proxyUrl: String?,
+        mediaList: List<ResolvedMedia>,
+        parsedEntry: ParsedYtEntry?
+    ) {
+        if (cacheTtlMs <= 0L || mediaList.isEmpty()) return
+        val now = clockMs()
+        if (inspectCache.size >= MAX_CACHE_ENTRIES) {
+            inspectCache.entries.removeIf { now - it.value.cachedAtMs >= cacheTtlMs }
+            if (inspectCache.size >= MAX_CACHE_ENTRIES) {
+                val oldest = inspectCache.entries.minByOrNull { it.value.cachedAtMs }?.key
+                if (oldest != null) inspectCache.remove(oldest)
+            }
+        }
+        val key = InspectCacheKey(requestUrl, includePlaylist, proxyUrl.orEmpty())
+        inspectCache[key] = CachedInspectEntry(
+            mediaList = mediaList,
+            parsedEntry = parsedEntry,
+            cachedAtMs = now
+        )
+    }
+
     suspend fun inspect(
         url: String,
         includePlaylist: Boolean = false,
@@ -161,10 +281,14 @@ class YtDlpEngine(
         httpClientOverride: OkHttpClient? = null
     ): List<ResolvedMedia> = withContext(Dispatchers.IO) {
         val normalizedUrl = normalizeYouTubeUrl(url)
+        val effectiveUrl = if (includePlaylist) normalizedUrl else stripPlaylistParamsForSingleVideo(normalizedUrl)
+        getCachedEntry(effectiveUrl, includePlaylist, proxyUrl)?.let { cached ->
+            return@withContext cached.mediaList
+        }
         try {
             ensureInitialized(httpClientOverride)
             executeInspectWithRetry(
-                normalizedUrl = normalizedUrl,
+                effectiveUrl = effectiveUrl,
                 includePlaylist = includePlaylist,
                 proxyUrl = proxyUrl,
                 httpClientOverride = httpClientOverride
@@ -185,36 +309,75 @@ class YtDlpEngine(
     }
 
     private suspend fun executeInspectWithRetry(
-        normalizedUrl: String,
+        effectiveUrl: String,
         includePlaylist: Boolean,
         proxyUrl: String?,
         httpClientOverride: OkHttpClient?
     ): List<ResolvedMedia> {
         return try {
-            runInspectOnce(normalizedUrl, includePlaylist, proxyUrl)
+            runInspectOnce(effectiveUrl, includePlaylist, proxyUrl)
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             if (!updatedThisSession && maybeUpdateYtDlp(httpClientOverride = httpClientOverride, force = true)) {
-                runInspectOnce(normalizedUrl, includePlaylist, proxyUrl)
+                runInspectOnce(effectiveUrl, includePlaylist, proxyUrl)
             } else {
                 throw t
             }
         }
     }
 
+    private fun executeRequest(req: YoutubeDLRequest): YtDlpExecResult {
+        inspectExecutor?.let { return it(req) }
+        val response = YoutubeDL.getInstance().execute(req, null, null)
+        return YtDlpExecResult(
+            out = response.out.orEmpty(),
+            err = response.err.orEmpty(),
+            exitCode = response.exitCode
+        )
+    }
+
     private fun runInspectOnce(
-        normalizedUrl: String,
+        effectiveUrl: String,
         includePlaylist: Boolean,
         proxyUrl: String?
     ): List<ResolvedMedia> {
-        val req = YoutubeDLRequest(normalizedUrl).apply {
-            addOption("--dump-single-json")
-            if (!includePlaylist) addOption("--no-playlist")
-            if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
+        var response: YtDlpExecResult
+        var rawJson: String
+        if (!includePlaylist) {
+            val compactReq = buildInspectRequest(
+                effectiveUrl = effectiveUrl,
+                includePlaylist = false,
+                proxyUrl = proxyUrl,
+                useCompactPrint = true
+            )
+            response = executeRequest(compactReq)
+            rawJson = response.out.trim()
+
+            // If --print produced empty/non-JSON output without an extraction ERROR:, fall back to --dump-single-json
+            val hasCompactJson = rawJson.lineSequence().any { it.trim().startsWith("{") }
+            val hasExplicitError = response.err.lineSequence().any { it.trim().startsWith("ERROR:", ignoreCase = true) }
+            if (!hasCompactJson && !hasExplicitError) {
+                val fallbackReq = buildInspectRequest(
+                    effectiveUrl = effectiveUrl,
+                    includePlaylist = false,
+                    proxyUrl = proxyUrl,
+                    useCompactPrint = false
+                )
+                response = executeRequest(fallbackReq)
+                rawJson = response.out.trim()
+            }
+        } else {
+            val playlistReq = buildInspectRequest(
+                effectiveUrl = effectiveUrl,
+                includePlaylist = true,
+                proxyUrl = proxyUrl,
+                useCompactPrint = false
+            )
+            response = executeRequest(playlistReq)
+            rawJson = response.out.trim()
         }
-        val response = YoutubeDL.getInstance().execute(req, null, null)
-        val rawJson = response.out.trim()
+
         if (rawJson.isBlank()) {
             val errDetail = extractMeaningfulErrorText(response.err).ifBlank {
                 "yt-dlp returned empty metadata (exitCode=${response.exitCode})"
@@ -223,13 +386,51 @@ class YtDlpEngine(
         }
         val mediaList = parseInspectResponse(
             jsonText = rawJson,
-            requestedUrl = normalizedUrl,
+            requestedUrl = effectiveUrl,
             includePlaylist = includePlaylist
         )
         if (mediaList.isEmpty()) {
-            throw IOException("yt-dlp returned no playable media entries for $normalizedUrl")
+            throw IOException("yt-dlp returned no playable media entries for $effectiveUrl")
         }
+        val parsedEntry = if (!includePlaylist) parseSingleEntryFromJson(rawJson) else null
+        putCachedEntry(
+            requestUrl = effectiveUrl,
+            includePlaylist = includePlaylist,
+            proxyUrl = proxyUrl,
+            mediaList = mediaList,
+            parsedEntry = parsedEntry
+        )
         return mediaList
+    }
+
+    private fun fetchSingleEntryForDownload(
+        effectiveUrl: String,
+        proxyUrl: String?
+    ): ParsedYtEntry? {
+        val compactReq = buildInspectRequest(
+            effectiveUrl = effectiveUrl,
+            includePlaylist = false,
+            proxyUrl = proxyUrl,
+            useCompactPrint = true
+        )
+        val firstResp = runCatching { executeRequest(compactReq) }.getOrNull()
+        val firstParsed = firstResp?.out?.let(::parseSingleEntryFromJson)
+        if (firstParsed != null && firstParsed.formats.isNotEmpty()) {
+            val mediaList = listOf(buildResolvedMedia(firstParsed, effectiveUrl))
+            putCachedEntry(effectiveUrl, false, proxyUrl, mediaList, firstParsed)
+            return firstParsed
+        }
+        val fallbackReq = buildInspectRequest(
+            effectiveUrl = effectiveUrl,
+            includePlaylist = false,
+            proxyUrl = proxyUrl,
+            useCompactPrint = false
+        )
+        val fallbackResp = runCatching { executeRequest(fallbackReq) }.getOrNull()
+        return fallbackResp?.out?.let(::parseSingleEntryFromJson)?.also { parsed ->
+            val mediaList = listOf(buildResolvedMedia(parsed, effectiveUrl))
+            putCachedEntry(effectiveUrl, false, proxyUrl, mediaList, parsed)
+        }
     }
 
     suspend fun download(
@@ -242,93 +443,65 @@ class YtDlpEngine(
         speedLimitKbPerSec: Int,
         proxyUrl: String? = null,
         httpClientOverride: OkHttpClient? = null,
+        knownTotalBytes: Long = -1L,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) = withContext(Dispatchers.IO) {
         val normalizedUrl = normalizeYouTubeUrl(originalUrl)
+        val effectiveUrl = if (downloadPlaylist) normalizedUrl else stripPlaylistParamsForSingleVideo(normalizedUrl)
         try {
             ensureInitialized(httpClientOverride)
             outputFile.parentFile?.mkdirs()
 
             // Try direct segmented extraction first for single videos without playlist expansion
             if (!downloadPlaylist) {
-                val infoReq = YoutubeDLRequest(normalizedUrl).apply {
-                    addOption("--dump-single-json")
-                    addOption("--no-playlist")
-                    if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
-                }
-                val entry = runCatching {
-                    val resp = YoutubeDL.getInstance().execute(infoReq, null, null)
-                    parseSingleEntryFromJson(resp.out)
-                }.getOrNull()
+                val cachedEntry = getCachedEntry(effectiveUrl, includePlaylist = false, proxyUrl = proxyUrl)?.parsedEntry
+                var entry = cachedEntry ?: fetchSingleEntryForDownload(effectiveUrl, proxyUrl)
+                var usedCachedEntry = cachedEntry != null
 
-                val formats = entry?.formats.orEmpty()
-                val chosen = if (!selectedFormatId.isNullOrBlank()) {
-                    formats.firstOrNull { it.formatId == selectedFormatId && !it.url.isNullOrBlank() }
-                } else {
-                    pickBestDirectCombinedOrVideo(formats)
-                }
-
-                val videoUrl = chosen?.url
-                val preferM4aAudio = chosen != null &&
-                    (chosen.ext.equals("mp4", ignoreCase = true) || outputFile.extension.equals("mp4", ignoreCase = true))
-                val chosenAudio = if (chosen != null && !chosen.hasAudio) {
-                    pickBestAudio(formats, preferM4a = preferM4aAudio)
-                } else {
-                    null
-                }
-                val audioUrl = chosenAudio?.url
-
-                if (!videoUrl.isNullOrBlank() && chosen.isDirectHttpStream) {
-                    val headers = chosen.httpHeaders
-                    val tempDir = File(outputFile.parentFile, ".yt_${System.currentTimeMillis()}").apply { mkdirs() }
-                    try {
-                        val videoTarget = if (audioUrl != null) File(tempDir, "v_stream.${chosen.ext ?: "mp4"}") else outputFile
-                        downloadHttpWithSegmentedEngine(videoUrl, headers, videoTarget, threadCount, speedLimitKbPerSec, httpClientOverride, onProgress)
-
-                        if (audioUrl != null) {
-                            val audioTarget = File(tempDir, "a_stream.${chosenAudio?.ext ?: "m4a"}")
-                            downloadHttpWithSegmentedEngine(audioUrl, headers, audioTarget, threadCount, speedLimitKbPerSec, httpClientOverride) {}
-                            val muxArgs = arrayOf(
-                                "-y",
-                                "-i", videoTarget.absolutePath,
-                                "-i", audioTarget.absolutePath,
-                                "-c", "copy",
-                                outputFile.absolutePath
-                            )
-                            val session = FFmpegKit.executeWithArguments(muxArgs)
-                            if (!ReturnCode.isSuccess(session.returnCode) || !outputFile.exists()) {
-                                throw IOException("FFmpeg mux failed for YouTube/Bilibili streams: ${session.failStackTrace ?: session.output?.takeLast(300).orEmpty()}")
-                            }
-                        }
-
-                        if (downloadSubtitles) {
-                            runCatching {
-                                val subDir = outputFile.parentFile ?: tempDir
-                                val subReq = YoutubeDLRequest(normalizedUrl).apply {
-                                    addOption("--skip-download")
-                                    addOption("--write-subs")
-                                    addOption("--write-auto-subs")
-                                    addOption("--sub-format", "srt/vtt/best")
-                                    addOption("--no-playlist")
-                                    if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
-                                    addOption("-o", File(subDir, "${outputFile.nameWithoutExtension}.%(ext)s").absolutePath)
-                                }
-                                YoutubeDL.getInstance().execute(subReq, null)
-                            }
-                        }
-                        val size = outputFile.length()
-                        onProgress(
-                            DownloadProgressSnapshot(
-                                downloadedBytes = size,
-                                totalBytes = size,
-                                speedBytesPerSec = 0L,
-                                chunks = listOf(ChunkSegment(0, 0L, (size - 1L).coerceAtLeast(0L), size, active = false))
-                            )
-                        )
-                        return@withContext
-                    } finally {
-                        tempDir.deleteRecursively()
+                for (attempt in 0..1) {
+                    val formats = entry?.formats.orEmpty()
+                    val chosen = if (!selectedFormatId.isNullOrBlank()) {
+                        formats.firstOrNull { it.formatId == selectedFormatId && !it.url.isNullOrBlank() }
+                    } else {
+                        pickBestDirectCombinedOrVideo(formats)
                     }
+
+                    val videoUrl = chosen?.url
+                    val preferM4aAudio = chosen != null &&
+                        (chosen.ext.equals("mp4", ignoreCase = true) || outputFile.extension.equals("mp4", ignoreCase = true))
+                    val chosenAudio = if (chosen != null && !chosen.hasAudio) {
+                        pickBestAudio(formats, preferM4a = preferM4aAudio)
+                    } else {
+                        null
+                    }
+
+                    if (!videoUrl.isNullOrBlank() && chosen.isDirectHttpStream) {
+                        try {
+                            executeDirectSegmentedDownload(
+                                effectiveUrl = effectiveUrl,
+                                outputFile = outputFile,
+                                chosen = chosen,
+                                chosenAudio = chosenAudio,
+                                threadCount = threadCount,
+                                downloadSubtitles = downloadSubtitles,
+                                speedLimitKbPerSec = speedLimitKbPerSec,
+                                proxyUrl = proxyUrl,
+                                httpClientOverride = httpClientOverride,
+                                onProgress = onProgress
+                            )
+                            return@withContext
+                        } catch (httpErr: ChunkHttpException) {
+                            val isExpiredLink = httpErr.statusCode == 403 || httpErr.statusCode == 410
+                            if (usedCachedEntry && isExpiredLink && attempt == 0) {
+                                invalidateCache(effectiveUrl)
+                                entry = fetchSingleEntryForDownload(effectiveUrl, proxyUrl)
+                                usedCachedEntry = false
+                                continue
+                            }
+                            throw httpErr
+                        }
+                    }
+                    break
                 }
             }
 
@@ -338,7 +511,7 @@ class YtDlpEngine(
             } else {
                 outputFile.absolutePath
             }
-            val dlReq = YoutubeDLRequest(normalizedUrl).apply {
+            val dlReq = YoutubeDLRequest(effectiveUrl).apply {
                 if (!selectedFormatId.isNullOrBlank()) {
                     addOption("-f", selectedFormatId)
                 } else {
@@ -352,25 +525,65 @@ class YtDlpEngine(
                 if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
                 addOption("-o", outTemplate)
             }
-            YoutubeDL.getInstance().execute(dlReq, null) { progress, _, _ ->
-                val pct = progress.coerceIn(0f, 100f).toLong()
-                // Emit synthetic percentage snapshot during yt-dlp native fallback
-                runBlocking {
-                    onProgress(
-                        DownloadProgressSnapshot(
-                            downloadedBytes = pct,
-                            totalBytes = 100L,
-                            speedBytesPerSec = 0L,
-                            chunks = listOf(ChunkSegment(0, 0L, 99L, pct, active = pct < 100L))
-                        )
-                    )
+            var lastSampleTimeMs = clockMs()
+            var lastSampleBytes = 0L
+            var lastKnownSpeed = 0L
+            YoutubeDL.getInstance().execute(dlReq, null) { progress, _, line ->
+                val parsedLine = parseYtDlpProgressLine(line)
+                val pctFraction = (progress.coerceIn(0f, 100f) / 100.0)
+                val total = parsedLine?.totalBytes?.takeIf { it > 0L } ?: knownTotalBytes
+                val downloaded = when {
+                    parsedLine != null && parsedLine.downloadedBytes > 0L -> parsedLine.downloadedBytes
+                    total > 0L -> (total * pctFraction).toLong()
+                    else -> 0L
                 }
+                val speed = parsedLine?.speedBytesPerSec?.takeIf { it > 0L } ?: run {
+                    val now = clockMs()
+                    val elapsedMs = now - lastSampleTimeMs
+                    val delta = (downloaded - lastSampleBytes).coerceAtLeast(0L)
+                    if (elapsedMs >= 300L && delta > 0L) {
+                        lastSampleTimeMs = now
+                        lastSampleBytes = downloaded
+                        (delta * 1000L) / elapsedMs
+                    } else {
+                        lastKnownSpeed
+                    }
+                }
+                lastKnownSpeed = speed
+                if (downloaded > 0L || total > 0L) {
+                    runBlocking {
+                        onProgress(
+                            DownloadProgressSnapshot(
+                                downloadedBytes = downloaded,
+                                totalBytes = total,
+                                speedBytesPerSec = speed,
+                                chunks = if (total > 0L) {
+                                    listOf(ChunkSegment(0, 0L, (total - 1L).coerceAtLeast(0L), downloaded, active = progress < 100f))
+                                } else {
+                                    emptyList()
+                                }
+                            )
+                        )
+                    }
+                }
+            }
+            if (!downloadPlaylist && outputFile.exists() && outputFile.length() > 0L) {
+                val size = outputFile.length()
+                onProgress(
+                    DownloadProgressSnapshot(
+                        downloadedBytes = size,
+                        totalBytes = size,
+                        speedBytesPerSec = 0L,
+                        chunks = listOf(ChunkSegment(0, 0L, (size - 1L).coerceAtLeast(0L), size, active = false))
+                    )
+                )
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (lre: LinkResolutionException) {
             throw lre
         } catch (t: Throwable) {
+            invalidateCache(effectiveUrl)
             val ver = runCatching { YoutubeDL.getInstance().version(context.applicationContext) }.getOrNull()
             throw LinkResolutionException(
                 category = FailureCategory.RESOLVER_FAILED,
@@ -381,16 +594,139 @@ class YtDlpEngine(
         }
     }
 
-    private suspend fun downloadHttpWithSegmentedEngine(
-        url: String,
-        headers: Map<String, String>,
-        target: File,
+    private suspend fun executeDirectSegmentedDownload(
+        effectiveUrl: String,
+        outputFile: File,
+        chosen: ParsedYtFormat,
+        chosenAudio: ParsedYtFormat?,
         threadCount: Int,
+        downloadSubtitles: Boolean,
         speedLimitKbPerSec: Int,
+        proxyUrl: String?,
         httpClientOverride: OkHttpClient?,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) {
         val activeClient = httpClientOverride ?: httpClient
+        val videoUrl = chosen.url ?: throw IOException("Missing direct video stream URL")
+        val videoHeaders = chosen.httpHeaders
+        val audioUrl = chosenAudio?.url
+        val audioHeaders = chosenAudio?.httpHeaders?.takeIf { it.isNotEmpty() } ?: videoHeaders
+
+        val videoProbe = probeDirectHttpStream(videoUrl, videoHeaders, activeClient)
+        val audioProbe = if (audioUrl != null) {
+            probeDirectHttpStream(audioUrl, audioHeaders, activeClient)
+        } else {
+            null
+        }
+
+        val estVideoTotal = videoProbe.totalBytes.takeIf { it > 0L } ?: chosen.fileSizeBytes
+        val estAudioTotal = audioProbe?.totalBytes?.takeIf { it > 0L } ?: (chosenAudio?.fileSizeBytes ?: 0L)
+        val combinedTotalBytes = if (audioUrl != null && estVideoTotal > 0L && estAudioTotal > 0L) {
+            estVideoTotal + estAudioTotal
+        } else {
+            estVideoTotal
+        }
+
+        val tempDir = File(outputFile.parentFile, ".yt_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            val videoTarget = if (audioUrl != null) File(tempDir, "v_stream.${chosen.ext ?: "mp4"}") else outputFile
+            segmentedEngine.download(
+                directUrl = videoUrl,
+                headers = videoHeaders,
+                outputFile = videoTarget,
+                totalBytes = videoProbe.totalBytes,
+                supportsRange = videoProbe.supportsRange,
+                threadCount = threadCount,
+                existingChunks = emptyList(),
+                speedLimitKbPerSec = speedLimitKbPerSec,
+                httpClientOverride = activeClient
+            ) { snap ->
+                if (audioUrl != null && combinedTotalBytes > 0L) {
+                    onProgress(
+                        snap.copy(
+                            totalBytes = combinedTotalBytes.coerceAtLeast(snap.downloadedBytes)
+                        )
+                    )
+                } else {
+                    onProgress(snap)
+                }
+            }
+
+            if (audioUrl != null) {
+                val actualVideoBytes = videoTarget.length().coerceAtLeast(0L)
+                val totalDuringAudio = if (estAudioTotal > 0L) actualVideoBytes + estAudioTotal else combinedTotalBytes
+                val audioTarget = File(tempDir, "a_stream.${chosenAudio?.ext ?: "m4a"}")
+                segmentedEngine.download(
+                    directUrl = audioUrl,
+                    headers = audioHeaders,
+                    outputFile = audioTarget,
+                    totalBytes = audioProbe?.totalBytes ?: -1L,
+                    supportsRange = audioProbe?.supportsRange ?: false,
+                    threadCount = threadCount,
+                    existingChunks = emptyList(),
+                    speedLimitKbPerSec = speedLimitKbPerSec,
+                    httpClientOverride = activeClient
+                ) { audioSnap ->
+                    val totalDown = actualVideoBytes + audioSnap.downloadedBytes
+                    val reportedTotal = totalDuringAudio.takeIf { it > 0L }?.coerceAtLeast(totalDown) ?: totalDown
+                    onProgress(
+                        DownloadProgressSnapshot(
+                            downloadedBytes = totalDown,
+                            totalBytes = reportedTotal,
+                            speedBytesPerSec = audioSnap.speedBytesPerSec,
+                            chunks = audioSnap.chunks
+                        )
+                    )
+                }
+
+                val muxArgs = arrayOf(
+                    "-y",
+                    "-i", videoTarget.absolutePath,
+                    "-i", audioTarget.absolutePath,
+                    "-c", "copy",
+                    outputFile.absolutePath
+                )
+                val session = FFmpegKit.executeWithArguments(muxArgs)
+                if (!ReturnCode.isSuccess(session.returnCode) || !outputFile.exists()) {
+                    throw IOException("FFmpeg mux failed for YouTube/Bilibili streams: ${session.failStackTrace ?: session.output?.takeLast(300).orEmpty()}")
+                }
+            }
+
+            if (downloadSubtitles) {
+                runCatching {
+                    val subDir = outputFile.parentFile ?: tempDir
+                    val subReq = YoutubeDLRequest(effectiveUrl).apply {
+                        addOption("--skip-download")
+                        addOption("--write-subs")
+                        addOption("--write-auto-subs")
+                        addOption("--sub-format", "srt/vtt/best")
+                        addOption("--no-playlist")
+                        if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
+                        addOption("-o", File(subDir, "${outputFile.nameWithoutExtension}.%(ext)s").absolutePath)
+                    }
+                    YoutubeDL.getInstance().execute(subReq, null)
+                }
+            }
+
+            val size = outputFile.length()
+            onProgress(
+                DownloadProgressSnapshot(
+                    downloadedBytes = size,
+                    totalBytes = size,
+                    speedBytesPerSec = 0L,
+                    chunks = listOf(ChunkSegment(0, 0L, (size - 1L).coerceAtLeast(0L), size, active = false))
+                )
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun probeDirectHttpStream(
+        url: String,
+        headers: Map<String, String>,
+        activeClient: OkHttpClient
+    ): StreamProbeResult {
         var totalBytes = -1L
         var supportsRange = false
         val probeReq = Request.Builder().url(url).apply {
@@ -398,6 +734,13 @@ class YtDlpEngine(
             header("Range", "bytes=0-0")
         }.build()
         activeClient.newCall(probeReq).execute().use { resp ->
+            if (!resp.isSuccessful && resp.code != 206) {
+                throw ChunkHttpException(
+                    statusCode = resp.code,
+                    retryAfterMs = SegmentedDownloadEngine.parseRetryAfterMs(resp.header("Retry-After")),
+                    message = "HTTP ${resp.code} probing stream URL"
+                )
+            }
             if (resp.code == 206) {
                 supportsRange = true
                 totalBytes = resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
@@ -405,29 +748,99 @@ class YtDlpEngine(
                 totalBytes = resp.header("Content-Length")?.toLongOrNull() ?: -1L
             }
         }
-        segmentedEngine.download(
-            directUrl = url,
-            headers = headers,
-            outputFile = target,
-            totalBytes = totalBytes,
-            supportsRange = supportsRange,
-            threadCount = threadCount,
-            existingChunks = emptyList(),
-            speedLimitKbPerSec = speedLimitKbPerSec,
-            httpClientOverride = activeClient,
-            onProgress = onProgress
-        )
+        return StreamProbeResult(totalBytes = totalBytes, supportsRange = supportsRange)
     }
 
     companion object {
+        internal const val DEFAULT_INSPECT_CACHE_TTL_MS = 5L * 60L * 1000L
+        private const val MAX_CACHE_ENTRIES = 50
         private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
         private const val YTDLP_LATEST_RELEASE_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
         private const val YTDLP_SHARED_PREFS = "youtubedl-android"
         private const val PREF_DLP_VERSION = "dlpVersion"
         private const val PREF_DLP_VERSION_NAME = "dlpVersionName"
+        private const val PREF_LAST_UPDATE_CHECK_MS = "lastUpdateCheckMs"
+        internal const val COMPACT_PRINT_TEMPLATE =
+            "%(.{id,title,fulltitle,ext,url,webpage_url,filesize,filesize_approx,formats.:.{format_id,url,ext,vcodec,acodec,protocol,width,height,tbr,abr,filesize,filesize_approx,http_headers}})j"
 
         private val BARE_CLASS_NAME_REGEX = Regex("""^[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)+$""")
         private val json = Json { ignoreUnknownKeys = true }
+
+        internal fun isYouTubeHost(rawUrl: String): Boolean {
+            val host = runCatching { URI(rawUrl.trim()).host?.lowercase()?.removePrefix("www.") }.getOrNull() ?: return false
+            return host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" || host == "youtu.be"
+        }
+
+        /**
+         * Strips playlist-only query parameters (`list`, `index`, `start_radio`, `pp`) when resolving
+         * a single YouTube watch video so yt-dlp skips playlist extraction unless requested.
+         */
+        internal fun stripPlaylistParamsForSingleVideo(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isBlank()) return trimmed
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+            if (!isYouTubeHost(trimmed)) return trimmed
+            val rawQuery = uri.rawQuery ?: return trimmed
+            val params = rawQuery.split('&').filter { it.isNotBlank() }
+            val hasVideoId = params.any { it.startsWith("v=", ignoreCase = true) && it.length > 2 }
+            if (!hasVideoId) return trimmed
+
+            val filtered = params.filterNot { param ->
+                param.startsWith("list=", ignoreCase = true) ||
+                    param.startsWith("index=", ignoreCase = true) ||
+                    param.startsWith("start_radio=", ignoreCase = true) ||
+                    param.startsWith("pp=", ignoreCase = true)
+            }
+            if (filtered.size == params.size) return trimmed
+            val queryStr = if (filtered.isNotEmpty()) "?${filtered.joinToString("&")}" else ""
+            val fragment = uri.rawFragment?.takeIf { it.isNotBlank() }?.let { "#$it" }.orEmpty()
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            return "${uri.scheme ?: "https"}://${uri.host}$portPart${uri.rawPath.orEmpty()}$queryStr$fragment"
+        }
+
+        internal fun buildInspectOptionPairs(
+            effectiveUrl: String,
+            includePlaylist: Boolean,
+            proxyUrl: String?,
+            useCompactPrint: Boolean
+        ): List<Pair<String, String?>> = buildList {
+            add("--skip-download" to null)
+            add("--no-warnings" to null)
+            add("--ignore-config" to null)
+            if (includePlaylist) {
+                add("--yes-playlist" to null)
+            } else {
+                add("--no-playlist" to null)
+                add("--playlist-items" to "1")
+            }
+            if (isYouTubeHost(effectiveUrl)) {
+                add("--extractor-args" to "youtube:skip=translated_subs;player_skip=initial_data")
+            }
+            if (useCompactPrint && !includePlaylist) {
+                add("--print" to COMPACT_PRINT_TEMPLATE)
+            } else {
+                add("--dump-single-json" to null)
+            }
+            if (!proxyUrl.isNullOrBlank()) {
+                add("--proxy" to proxyUrl)
+            }
+        }
+
+        internal fun buildInspectRequest(
+            effectiveUrl: String,
+            includePlaylist: Boolean,
+            proxyUrl: String?,
+            useCompactPrint: Boolean
+        ): YoutubeDLRequest = YoutubeDLRequest(effectiveUrl).apply {
+            buildInspectOptionPairs(
+                effectiveUrl = effectiveUrl,
+                includePlaylist = includePlaylist,
+                proxyUrl = proxyUrl,
+                useCompactPrint = useCompactPrint
+            ).forEach { (flag, value) ->
+                if (value == null) addOption(flag) else addOption(flag, value)
+            }
+        }
 
         /**
          * Normalizes `youtu.be/<videoId>` short links to canonical `https://www.youtube.com/watch?v=<videoId>`
@@ -660,6 +1073,11 @@ class YtDlpEngine(
                     } else {
                         "mp4"
                     }
+                    val qualitySize = if (chosen.fileSizeBytes > 0L) {
+                        chosen.fileSizeBytes + (pairedAudio?.fileSizeBytes ?: 0L)
+                    } else {
+                        -1L
+                    }
                     StreamQualityOption(
                         id = chosen.formatId ?: "${height}p",
                         label = "${height}p (${chosen.ext ?: outExt})",
@@ -668,7 +1086,8 @@ class YtDlpEngine(
                         bandwidthBps = (chosen.tbrKbps * 1000.0).toLong(),
                         width = chosen.width,
                         height = height,
-                        extension = outExt
+                        extension = outExt,
+                        estimatedSizeBytes = qualitySize
                     )
                 }
 
@@ -681,7 +1100,8 @@ class YtDlpEngine(
                             label = "Audio Only (${bestAnyAudio.ext ?: "m4a"})",
                             url = audioUrl,
                             bandwidthBps = (bestAnyAudio.abrKbps * 1000.0).toLong(),
-                            extension = bestAnyAudio.ext ?: "m4a"
+                            extension = bestAnyAudio.ext ?: "m4a",
+                            estimatedSizeBytes = bestAnyAudio.fileSizeBytes.takeIf { it > 0L } ?: -1L
                         )
                     )
                 }
@@ -805,6 +1225,50 @@ class YtDlpEngine(
         internal fun isBareClassName(text: String): Boolean {
             val trimmed = text.trim()
             return trimmed.isNotEmpty() && !trimmed.contains(' ') && BARE_CLASS_NAME_REGEX.matches(trimmed)
+        }
+
+        private val YTDLP_PROGRESS_REGEX = Regex(
+            """(\d+(?:\.\d+)?)%\s+of\s+~?\s*([0-9.]+)\s*([KMGT]?i?B)(?:.*?\bat\s+([0-9.]+)\s*([KMGT]?i?B)/s)?""",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal fun parseYtDlpProgressLine(line: String?): ParsedYtDlpProgress? {
+            if (line.isNullOrBlank()) return null
+            val match = YTDLP_PROGRESS_REGEX.find(line) ?: return null
+            val pct = match.groupValues[1].toDoubleOrNull()?.coerceIn(0.0, 100.0) ?: return null
+            val totalVal = match.groupValues[2].toDoubleOrNull() ?: return null
+            val totalUnit = match.groupValues[3]
+            val totalBytes = parseHumanSizeBytes(totalVal, totalUnit)
+            if (totalBytes <= 0L) return null
+            val downloadedBytes = ((totalBytes * pct) / 100.0).toLong().coerceIn(0L, totalBytes)
+            val speedVal = match.groupValues[4].toDoubleOrNull()
+            val speedUnit = match.groupValues[5]
+            val speedBytesPerSec = if (speedVal != null && speedUnit.isNotBlank()) {
+                parseHumanSizeBytes(speedVal, speedUnit)
+            } else {
+                0L
+            }
+            return ParsedYtDlpProgress(
+                downloadedBytes = downloadedBytes,
+                totalBytes = totalBytes,
+                speedBytesPerSec = speedBytesPerSec
+            )
+        }
+
+        private fun parseHumanSizeBytes(value: Double, unit: String): Long {
+            val multiplier = when (unit.uppercase()) {
+                "B" -> 1.0
+                "KIB" -> 1024.0
+                "MIB" -> 1024.0 * 1024.0
+                "GIB" -> 1024.0 * 1024.0 * 1024.0
+                "TIB" -> 1024.0 * 1024.0 * 1024.0 * 1024.0
+                "KB" -> 1000.0
+                "MB" -> 1000.0 * 1000.0
+                "GB" -> 1000.0 * 1000.0 * 1000.0
+                "TB" -> 1000.0 * 1000.0 * 1000.0 * 1000.0
+                else -> 1.0
+            }
+            return (value * multiplier).toLong().coerceAtLeast(0L)
         }
     }
 }
