@@ -3,9 +3,13 @@ name: Build Android APK
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -16,7 +20,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
@@ -35,14 +39,52 @@ jobs:
       - name: Build Release APK (unsigned)
         run: gradle assembleRelease
 
-      - name: Upload Debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: GhostMediaDownloader-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+      - name: Sign Release APK for direct installation
+        run: |
+          KEYSTORE=/tmp/ghostmedia-release.jks
+          keytool -genkeypair -v -keystore "$KEYSTORE" \
+            -alias ghostmedia -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass ghostmedia123 -keypass ghostmedia123 \
+            -dname "CN=GhostMedia, OU=Personal, O=GhostMedia, L=Local, ST=NA, C=US"
 
-      - name: Upload Release APK
+          UNSIGNED_APK=$(ls app/build/outputs/apk/release/*-unsigned.apk | head -n 1)
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          mkdir -p dist
+
+          cp app/build/outputs/apk/debug/*.apk dist/GhostMedia-debug.apk
+          "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$UNSIGNED_APK" /tmp/aligned-release.apk
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias ghostmedia \
+            --ks-pass pass:ghostmedia123 \
+            --key-pass pass:ghostmedia123 \
+            --out dist/GhostMedia-release.apk \
+            /tmp/aligned-release.apk
+          ls -lh dist/
+
+      - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GhostMediaDownloader-release-unsigned-apk
-          path: app/build/outputs/apk/release/*.apk
+          name: GhostMedia-debug-apk
+          path: dist/GhostMedia-debug.apk
+
+      - name: Upload Signed Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GhostMedia-release-apk
+          path: dist/GhostMedia-release.apk
+
+      - name: Publish APKs to GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.0"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          gh release delete "$TAG" --yes || true
+          gh release create "$TAG" dist/GhostMedia-release.apk dist/GhostMedia-debug.apk \
+            --target "${{ github.sha }}" \
+            --title "GhostMedia $TAG" \
+            --notes "Built-in FFmpeg + 1DM/Ghost-Downloader-3 segmented engine (Mega.nz & GoFile.io). Install \`GhostMedia-release.apk\` directly on Android."
