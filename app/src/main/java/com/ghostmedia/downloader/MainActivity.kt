@@ -197,12 +197,38 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         val extracted = when (intent.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
-            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_VIEW -> intent.dataString ?: intent.getStringExtra(Intent.EXTRA_TEXT)
             else -> null
         } ?: return
 
         val urlMatch = Regex("""https?://\S+""").find(extracted)?.value ?: return
-        viewModel.openAddDialog(initialUrl = urlMatch, autoProbe = true)
+        val headers = extractHeadersFromIntent(intent)
+        val suggestedName = intent.getStringExtra("filename")
+            ?: intent.getStringExtra("extra_filename")
+            ?: intent.getStringExtra(Intent.EXTRA_TITLE)
+
+        viewModel.openAddDialog(
+            initialUrl = urlMatch,
+            headers = headers,
+            autoProbe = true
+        )
+        if (!suggestedName.isNullOrBlank()) {
+            viewModel.updateDialogFileName(suggestedName)
+        }
+    }
+
+    private fun extractHeadersFromIntent(intent: Intent): Map<String, String> = buildMap {
+        intent.getBundleExtra("com.android.browser.headers")?.let { bundle ->
+            for (key in bundle.keySet()) {
+                bundle.getString(key)?.let { value -> put(key, value) }
+            }
+        }
+        intent.getStringExtra("Referer")?.let { put("Referer", it) }
+        intent.getStringExtra("referer")?.let { put("Referer", it) }
+        intent.getStringExtra("Cookie")?.let { put("Cookie", it) }
+        intent.getStringExtra("cookies")?.let { put("Cookie", it) }
+        intent.getStringExtra("User-Agent")?.let { put("User-Agent", it) }
+        intent.getStringExtra("user_agent")?.let { put("User-Agent", it) }
     }
 
     private fun requestNotificationPermissionIfNeeded() {

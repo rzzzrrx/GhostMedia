@@ -53,7 +53,44 @@
                 <data android:scheme="https" android:host="mega.nz" />
                 <data android:scheme="https" android:host="gofile.io" />
             </intent-filter>
+
+            <!-- Handle typed external download intents (video/*, audio/*, application/*, */*) from browsers -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
+
+        <!-- Exposed external downloader target so browsers (e.g. Bare Browser, Via, Soul) detect GhostMedia -->
+        <activity-alias
+            android:name=".ExternalDownloaderAlias"
+            android:exported="true"
+            android:label="GhostMedia Downloader"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity-alias>
 
         <service
             android:name=".service.TransferForegroundService"
