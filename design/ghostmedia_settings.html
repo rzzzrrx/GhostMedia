@@ -1,0 +1,266 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GhostMedia — Settings</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'teal-accent': '#14B8A6',
+        'light-primary': '#006B5F',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#14B8A6',
+        'light-on-primary-container': '#00423B',
+        'light-secondary': '#38665F',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#B9E9E0',
+        'light-on-secondary-container': '#3D6B63',
+        'light-tertiary': '#9B4426',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#F38764',
+        'light-on-tertiary-container': '#6C2106',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F4FBF8',
+        'light-on-background': '#161D1B',
+        'light-surface': '#F4FBF8',
+        'light-surface-dim': '#D5DBD9',
+        'light-surface-bright': '#F4FBF8',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#EFF5F2',
+        'light-surface-container': '#E9EFEC',
+        'light-surface-container-high': '#E3EAE7',
+        'light-surface-container-highest': '#DDE4E1',
+        'light-on-surface': '#161D1B',
+        'light-surface-variant': '#D7E6E1',
+        'light-on-surface-variant': '#3C4947',
+        'light-outline': '#6C7A77',
+        'light-outline-variant': '#BBCAC6',
+        'light-inverse-surface': '#2B3230',
+        'light-inverse-on-surface': '#ECF2EF',
+        'light-inverse-primary': '#4FDBC8',
+        'dark-primary': '#4FDBC8',
+        'dark-on-primary': '#003731',
+        'dark-primary-container': '#14B8A6',
+        'dark-on-primary-container': '#00423B',
+        'dark-secondary': '#A0D0C6',
+        'dark-on-secondary': '#003731',
+        'dark-secondary-container': '#21514A',
+        'dark-on-secondary-container': '#92C2B8',
+        'dark-tertiary': '#FFB59E',
+        'dark-on-tertiary': '#5E1800',
+        'dark-tertiary-container': '#F38764',
+        'dark-on-tertiary-container': '#6C2106',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#0E1513',
+        'dark-on-background': '#DDE4E1',
+        'dark-surface': '#0E1513',
+        'dark-surface-dim': '#0E1513',
+        'dark-surface-bright': '#343B39',
+        'dark-surface-container-lowest': '#090F0E',
+        'dark-surface-container-low': '#161D1B',
+        'dark-surface-container': '#1A211F',
+        'dark-surface-container-high': '#252B2A',
+        'dark-surface-container-highest': '#2F3634',
+        'dark-on-surface': '#DDE4E1',
+        'dark-surface-variant': '#3C4947',
+        'dark-on-surface-variant': '#BBCAC6',
+        'dark-outline': '#859490',
+        'dark-outline-variant': '#3C4947',
+        'dark-inverse-surface': '#DDE4E1',
+        'dark-inverse-on-surface': '#2B3230',
+        'dark-inverse-primary': '#006B5F',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '16px',
+        'gutter-xl': '24px',
+        'section': '32px',
+        'page-margin': '16px',
+      },
+      fontFamily: {
+        'display': ['"Space Grotesk"', 'sans-serif'],
+        'headline': ['"Space Grotesk"', 'sans-serif'],
+        'title': ['"Space Grotesk"', 'sans-serif'],
+        'body': ['"Ubuntu"', 'sans-serif'],
+        'label': ['"Ubuntu"', 'sans-serif'],
+        'mono': ['"Space Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '32px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['20px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0.1px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.25px', fontWeight: '500' }],
+        'label-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.3px', fontWeight: '500' }],
+        'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '250ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&amp;family=Ubuntu:wght@400;500&amp;family=Space+Mono:wght@400&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface antialiased">
+  <div class="min-h-[884px] flex flex-col bg-light-surface dark:bg-dark-surface" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+    <!-- Top App Bar -->
+    <header class="sticky top-0 z-20 bg-light-surface dark:bg-dark-surface px-page-margin py-gutter-md flex items-center justify-between gap-gutter-md">
+      <div class="flex items-center gap-gutter-sm">
+        <div class="w-9 h-9 rounded-md bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container flex items-center justify-center">
+          <span class="material-symbols-outlined text-headline-md" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">downloading</span>
+        </div>
+        <h1 data-design-text-token="headline-md" class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface">GhostMedia</h1>
+      </div>
+
+      <button data-component-id="button-icon-search" data-component-type="button" data-component-variant="icon" type="button" aria-label="Search settings" class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant transition-colors duration-state-change ease-state-change hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-accent">
+        <span class="material-symbols-outlined text-headline-md" aria-hidden="true">search</span>
+      </button>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-1 px-page-margin pb-gutter-xl flex flex-col gap-gutter-lg">
+
+      <!-- Downloads Settings Group -->
+      <section aria-label="Download settings" class="flex flex-col gap-gutter-sm">
+        <h2 data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary dark:text-dark-primary px-gutter-xs">Downloader (IDM)</h2>
+        <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
+          <div class="p-gutter-lg flex items-center justify-between gap-gutter-md">
+            <div class="min-w-0 flex flex-col gap-gutter-xs">
+              <span data-design-text-token="body-lg" class="font-body text-body-lg text-light-on-surface dark:text-dark-on-surface">Save directory</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant truncate">/Download/GhostMedia</span>
+            </div>
+            <span class="material-symbols-outlined text-body-lg text-light-on-surface-variant dark:text-dark-on-surface-variant" aria-hidden="true">chevron_right</span>
+          </div>
+
+          <div class="p-gutter-lg flex items-center justify-between gap-gutter-md">
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="body-lg" class="font-body text-body-lg text-light-on-surface dark:text-dark-on-surface">Parallel threads</span>
+              <span data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">Multi-part chunking per file</span>
+            </div>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm rounded-full bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container px-gutter-md py-gutter-xs tabular-nums">8T</span>
+          </div>
+
+          <label class="p-gutter-lg flex items-center justify-between gap-gutter-md cursor-pointer">
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="body-lg" class="font-body text-body-lg text-light-on-surface dark:text-dark-on-surface">Wi-Fi only</span>
+              <span data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">Pause active queue on cellular</span>
+            </div>
+            <input type="checkbox" checked class="w-10 h-6 rounded-full bg-light-primary dark:bg-dark-primary border-0 text-light-primary dark:text-dark-primary focus:ring-teal-accent">
+          </label>
+        </div>
+      </section>
+
+      <!-- FFmpeg & Browser Settings Group -->
+      <section aria-label="FFmpeg and browser settings" class="flex flex-col gap-gutter-sm">
+        <h2 data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary dark:text-dark-primary px-gutter-xs">FFmpeg &amp; Browser</h2>
+        <div class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
+          <label class="p-gutter-lg flex items-center justify-between gap-gutter-md cursor-pointer">
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="body-lg" class="font-body text-body-lg text-light-on-surface dark:text-dark-on-surface">Auto-extract M4A audio</span>
+              <span data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">Run FFmpeg muxing on completion</span>
+            </div>
+            <input type="checkbox" checked class="w-10 h-6 rounded-full bg-light-primary dark:bg-dark-primary border-0 text-light-primary dark:text-dark-primary focus:ring-teal-accent">
+          </label>
+
+          <label class="p-gutter-lg flex items-center justify-between gap-gutter-md cursor-pointer">
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="body-lg" class="font-body text-body-lg text-light-on-surface dark:text-dark-on-surface">Browser ad blocker</span>
+              <span data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">Filter popups and tracking scripts</span>
+            </div>
+            <input type="checkbox" checked class="w-10 h-6 rounded-full bg-light-primary dark:bg-dark-primary border-0 text-light-primary dark:text-dark-primary focus:ring-teal-accent">
+          </label>
+        </div>
+      </section>
+
+      <!-- About & Storage -->
+      <section aria-label="App info" class="rounded-lg bg-light-surface-container dark:bg-dark-surface-container p-gutter-lg flex items-center justify-between gap-gutter-md">
+        <div class="flex flex-col gap-gutter-xs">
+          <span data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">GhostMedia • IDM + FFmpeg</span>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">v2.4.0 • 42.6 MB cache</span>
+        </div>
+        <button type="button" class="rounded-full bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface dark:text-dark-on-surface px-gutter-md py-gutter-xs">
+          <span data-design-text-token="label-md" class="font-label text-label-md">Clear</span>
+        </button>
+      </section>
+
+    </main>
+
+    <!-- Material Design 3 Bottom Navigation Bar -->
+    <nav aria-label="Primary navigation" class="sticky bottom-0 z-20 bg-light-surface-container-low dark:bg-dark-surface-container-low border-t border-light-outline-variant dark:border-dark-outline-variant px-gutter-sm py-gutter-sm">
+      <div class="grid grid-cols-4 items-center gap-gutter-xs">
+        <a href="#downloads" class="flex flex-col items-center justify-center gap-gutter-xs py-gutter-xs text-light-on-surface-variant dark:text-dark-on-surface-variant transition-colors duration-state-change ease-state-change hover:text-light-on-surface dark:hover:text-dark-on-surface">
+          <span class="inline-flex items-center justify-center w-14 h-7 rounded-full">
+            <span class="material-symbols-outlined text-body-lg" aria-hidden="true">download</span>
+          </span>
+          <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant">Downloads</span>
+        </a>
+
+        <a href="#browser" class="flex flex-col items-center justify-center gap-gutter-xs py-gutter-xs text-light-on-surface-variant dark:text-dark-on-surface-variant transition-colors duration-state-change ease-state-change hover:text-light-on-surface dark:hover:text-dark-on-surface">
+          <span class="inline-flex items-center justify-center w-14 h-7 rounded-full">
+            <span class="material-symbols-outlined text-body-lg" aria-hidden="true">language</span>
+          </span>
+          <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant">Browser</span>
+        </a>
+
+        <a href="#ffmpeg" class="flex flex-col items-center justify-center gap-gutter-xs py-gutter-xs text-light-on-surface-variant dark:text-dark-on-surface-variant transition-colors duration-state-change ease-state-change hover:text-light-on-surface dark:hover:text-dark-on-surface">
+          <span class="inline-flex items-center justify-center w-14 h-7 rounded-full">
+            <span class="material-symbols-outlined text-body-lg" aria-hidden="true">audio_file</span>
+          </span>
+          <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant">FFmpeg</span>
+        </a>
+
+        <a href="#settings" aria-current="page" class="flex flex-col items-center justify-center gap-gutter-xs py-gutter-xs text-light-on-surface dark:text-dark-on-surface">
+          <span class="inline-flex items-center justify-center w-14 h-7 rounded-full bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container">
+            <span class="material-symbols-outlined text-body-lg" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">settings</span>
+          </span>
+          <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface dark:text-dark-on-surface">Settings</span>
+        </a>
+      </div>
+    </nav>
+
+  </div>
+
+
+</body></html>

@@ -401,9 +401,7 @@ class EngineUnitTest {
         try {
             val tmpDir = Files.createTempDirectory("ghost_429_test").toFile()
             val outFile = File(tmpDir, "video.mp4")
-            val engine = SegmentedDownloadEngine(OkHttpClient()) { ms ->
-                synchronized(recordedBackoffs) { recordedBackoffs.add(ms) }
-            }
+            val engine = SegmentedDownloadEngine(OkHttpClient(), backoffDelayFn = { ms -> synchronized(recordedBackoffs) { recordedBackoffs.add(ms) } })
 
             engine.download(
                 directUrl = server.url("/video.mp4").toString(),
@@ -463,7 +461,7 @@ class EngineUnitTest {
         try {
             val tmpDir = Files.createTempDirectory("ghost_eof_test").toFile()
             val outFile = File(tmpDir, "eof.mp4")
-            val engine = SegmentedDownloadEngine(OkHttpClient()) {}
+            val engine = SegmentedDownloadEngine(OkHttpClient())
 
             var lastSnapshot: DownloadProgressSnapshot? = null
             engine.download(
@@ -514,7 +512,7 @@ class EngineUnitTest {
         try {
             val tmpDir = Files.createTempDirectory("ghost_resume_test").toFile()
             val outFile = File(tmpDir, "resume.mp4")
-            val engine = SegmentedDownloadEngine(OkHttpClient()) {}
+            val engine = SegmentedDownloadEngine(OkHttpClient())
             var savedChunks: List<ChunkSegment> = emptyList()
 
             val failed = runCatching {
@@ -618,7 +616,7 @@ class EngineUnitTest {
         try {
             val tmpDir = Files.createTempDirectory("ghost_update_link_test").toFile()
             val outFile = File(tmpDir, "movie.mp4")
-            val engine = SegmentedDownloadEngine(OkHttpClient()) {}
+            val engine = SegmentedDownloadEngine(OkHttpClient())
             var savedChunks: List<ChunkSegment> = emptyList()
 
             val firstRun = runCatching {
@@ -1100,9 +1098,7 @@ class EngineUnitTest {
         try {
             val tmpDir = Files.createTempDirectory("ghost_503_test").toFile()
             val outFile = File(tmpDir, "throttled.bin")
-            val engine = SegmentedDownloadEngine(OkHttpClient()) { ms ->
-                synchronized(backoffs) { backoffs.add(ms) }
-            }
+            val engine = SegmentedDownloadEngine(OkHttpClient(), backoffDelayFn = { ms -> synchronized(backoffs) { backoffs.add(ms) } })
 
             engine.download(
                 directUrl = server.url("/throttled.bin").toString(),
