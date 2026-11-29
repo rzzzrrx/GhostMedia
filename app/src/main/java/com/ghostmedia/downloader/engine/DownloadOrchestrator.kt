@@ -541,6 +541,8 @@ class DownloadOrchestrator(
                         headers = headers,
                         outputFile = targetFile,
                         threadCount = currentTask.threadCount,
+                        isLiveRecording = protocolConfig.isLiveStream,
+                        liveDurationLimitSec = protocolConfig.liveDurationLimitSec,
                         onProgress = onProgressSnapshot
                     )
                 }
@@ -595,6 +597,30 @@ class DownloadOrchestrator(
                 }
             }
 
+            // Post-download hash verification (MD5 / SHA-1 / SHA-256) when expectedHash is provided
+            var verificationNote: String? = null
+            if (!protocolConfig.expectedHash.isNullOrBlank()) {
+                val verification = HashVerifier.verify(
+                    file = targetFile,
+                    expectedHash = protocolConfig.expectedHash,
+                    explicitAlgorithm = protocolConfig.expectedHashAlgorithm
+                )
+                if (!verification.matched) {
+                    val latestFailed = dao.getById(taskId) ?: currentTask
+                    dao.update(
+                        latestFailed.copy(
+                            status = DownloadStatus.FAILED,
+                            speedBytesPerSec = 0L,
+                            errorMessage = "Hash mismatch (${verification.algorithm.label}): " +
+                                "expected ${verification.expected}, got ${verification.actual}.\n" +
+                                "Next: Tap Delete or Retry to re-download from a clean source."
+                        )
+                    )
+                    return
+                }
+                verificationNote = "Verified ${verification.algorithm.label}: ${verification.actual.take(12)}..."
+            }
+
             // Export video/file to public MediaStore Downloads/GhostMedia/{Videos,Musics,Others}
             val latest = dao.getById(taskId) ?: currentTask
             val category = LinkResolver.classifyCategory(latest.fileName, latest.mimeType)
@@ -613,6 +639,7 @@ class DownloadOrchestrator(
                     latest.copy(
                         status = DownloadStatus.COMPLETED,
                         speedBytesPerSec = 0L,
+                        conversionMessage = verificationNote ?: latest.conversionMessage,
                         completedAt = System.currentTimeMillis()
                     )
                 )

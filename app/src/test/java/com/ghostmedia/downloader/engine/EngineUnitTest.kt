@@ -12,6 +12,7 @@ import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
 import com.ghostmedia.downloader.engine.protocol.DashParser
 import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
+import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
 import com.ghostmedia.downloader.engine.protocol.HlsParser
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.MegaCrypto
@@ -805,5 +806,96 @@ class EngineUnitTest {
         assertEquals(SourceType.FTP, resolver.detectSourceType("ftp://mirror.example.com/file.iso"))
         assertEquals(SourceType.YTDLP, resolver.detectSourceType("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
         assertEquals(SourceType.YTDLP, resolver.detectSourceType("https://www.bilibili.com/video/BV1xx411c7mD"))
+    }
+
+    @Test
+    fun `hash verifier validates MD5, SHA1, and SHA256 with auto detection and detects mismatches`() {
+        val tmpDir = Files.createTempDirectory("ghost_hash_test").toFile()
+        val file = File(tmpDir, "sample.bin")
+        val content = "GhostMedia checksum payload 12345".toByteArray()
+        file.writeBytes(content)
+
+        try {
+            val md5 = HashVerifier.computeFileHash(file, HashAlgorithm.MD5)
+            val sha1 = HashVerifier.computeFileHash(file, HashAlgorithm.SHA1)
+            val sha256 = HashVerifier.computeFileHash(file, HashAlgorithm.SHA256)
+
+            assertEquals(32, md5.length)
+            assertEquals(40, sha1.length)
+            assertEquals(64, sha256.length)
+
+            assertTrue(HashVerifier.verify(file, md5).matched)
+            assertTrue(HashVerifier.verify(file, sha1.uppercase()).matched)
+            assertTrue(HashVerifier.verify(file, sha256).matched)
+            assertFalse(HashVerifier.verify(file, "0".repeat(64)).matched)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `live M3U8 recorder captures sliding window segments to TS without duplicates`() = runTest {
+        val seg1 = ByteArray(188 * 4) { 0x47.toByte() }
+        val seg2 = ByteArray(188 * 4) { 0x48.toByte() }
+        val seg3 = ByteArray(188 * 4) { 0x49.toByte() }
+        val playlistPolls = AtomicInteger(0)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/live.m3u8" -> {
+                        val poll = playlistPolls.incrementAndGet()
+                        val body = if (poll == 1) {
+                            """
+                            #EXTM3U
+                            #EXT-X-TARGETDURATION:2
+                            #EXTINF:2.0,
+                            /seg1.ts
+                            #EXTINF:2.0,
+                            /seg2.ts
+                            """.trimIndent()
+                        } else {
+                            """
+                            #EXTM3U
+                            #EXT-X-TARGETDURATION:2
+                            #EXTINF:2.0,
+                            /seg2.ts
+                            #EXTINF:2.0,
+                            /seg3.ts
+                            #EXT-X-ENDLIST
+                            """.trimIndent()
+                        }
+                        MockResponse().setResponseCode(200).setBody(body)
+                    }
+                    "/seg1.ts" -> MockResponse().setResponseCode(200).setBody(Buffer().write(seg1))
+                    "/seg2.ts" -> MockResponse().setResponseCode(200).setBody(Buffer().write(seg2))
+                    "/seg3.ts" -> MockResponse().setResponseCode(200).setBody(Buffer().write(seg3))
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        try {
+            val tmpDir = Files.createTempDirectory("ghost_live_hls_test").toFile()
+            val outFile = File(tmpDir, "live_capture.ts")
+            val client = OkHttpClient()
+            val downloader = HlsDashDownloader(client, SegmentedDownloadEngine(client))
+
+            downloader.recordLiveHls(
+                mediaPlaylistUrl = server.url("/live.m3u8").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                durationLimitSec = 0L,
+                pollIntervalMsOverride = 10L
+            ) {}
+
+            // Expected: seg1 + seg2 + seg3 (seg2 NOT duplicated across sliding window polls)
+            assertArrayEquals(seg1 + seg2 + seg3, outFile.readBytes())
+            tmpDir.deleteRecursively()
+        } finally {
+            server.shutdown()
+        }
     }
 }

@@ -51,6 +51,9 @@ fun AddDownloadDialog(
     onQualityChange: (StreamQualityOption) -> Unit = {},
     onSubtitlesChange: (Boolean) -> Unit = {},
     onPlaylistChange: (Boolean) -> Unit = {},
+    onLiveDurationChange: (String) -> Unit = {},
+    onExpectedHashChange: (String) -> Unit = {},
+    onHashAlgorithmChange: (String) -> Unit = {},
     onStartNow: () -> Unit,
     onQueuePaused: () -> Unit
 ) {
@@ -178,6 +181,37 @@ fun AddDownloadDialog(
                     ) {
                         Text("Download full playlist (optional)", style = MaterialTheme.typography.bodySmall)
                         Switch(checked = state.downloadPlaylist, onCheckedChange = onPlaylistChange)
+                    }
+                }
+
+                val isHls = state.url.substringBefore('?').lowercase().endsWith(".m3u8") ||
+                    state.resolvedItems.firstOrNull()?.isLiveStream == true
+                if (isHls) {
+                    OutlinedTextField(
+                        value = state.liveDurationLimitMinutes,
+                        onValueChange = onLiveDurationChange,
+                        label = { Text("Live M3U8 duration limit (minutes, optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                OutlinedTextField(
+                    value = state.expectedHash,
+                    onValueChange = onExpectedHashChange,
+                    label = { Text("Expected Hash MD5/SHA1/SHA256 (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (state.expectedHash.isNotBlank()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("AUTO", "MD5", "SHA1", "SHA256").forEach { alg ->
+                            FilterChip(
+                                selected = state.hashAlgorithm == alg,
+                                onClick = { onHashAlgorithmChange(alg) },
+                                label = { Text(alg) }
+                            )
+                        }
                     }
                 }
 

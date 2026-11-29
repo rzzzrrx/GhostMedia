@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -416,6 +417,8 @@ class HlsDashDownloader(
         headers: Map<String, String>,
         outputFile: File,
         threadCount: Int,
+        isLiveRecording: Boolean = false,
+        liveDurationLimitSec: Long = 0L,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ) = withContext(Dispatchers.IO) {
         val playlistText = fetchText(playlistUrl, headers)
@@ -426,6 +429,16 @@ class HlsDashDownloader(
         }
         val mediaText = if (targetMediaUrl == playlistUrl) playlistText else fetchText(targetMediaUrl, headers)
         val playlist = HlsParser.parseMediaPlaylist(targetMediaUrl, mediaText)
+        if (isLiveRecording || playlist.isLive) {
+            recordLiveHls(
+                mediaPlaylistUrl = targetMediaUrl,
+                headers = headers,
+                outputFile = outputFile,
+                durationLimitSec = liveDurationLimitSec,
+                onProgress = onProgress
+            )
+            return@withContext
+        }
         if (playlist.segments.isEmpty()) {
             throw IOException("HLS playlist contains no media segments")
         }
@@ -509,6 +522,109 @@ class HlsDashDownloader(
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    /**
+     * Records a live M3U8 stream continuously to a `.ts` file until `#EXT-X-ENDLIST` appears,
+     * [durationLimitSec] is reached (if > 0), or the user stops/cancels the task.
+     */
+    suspend fun recordLiveHls(
+        mediaPlaylistUrl: String,
+        headers: Map<String, String>,
+        outputFile: File,
+        durationLimitSec: Long = 0L,
+        pollIntervalMsOverride: Long? = null,
+        onProgress: suspend (DownloadProgressSnapshot) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        outputFile.parentFile?.mkdirs()
+        val seenSegmentUrls = LinkedHashSet<String>()
+        val keyCache = mutableMapOf<String, ByteArray>()
+        var initWritten = false
+        var totalBytesWritten = outputFile.length().coerceAtLeast(0L)
+        var recordedDurationSec = 0.0
+        val startMs = System.currentTimeMillis()
+        var emptyPolls = 0
+
+        FileOutputStream(outputFile, true).use { out ->
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val playlistText = fetchText(mediaPlaylistUrl, headers)
+                val playlist = HlsParser.parseMediaPlaylist(mediaPlaylistUrl, playlistText)
+
+                if (!initWritten && !playlist.initSegmentUrl.isNullOrBlank()) {
+                    val initBytes = fetchBytes(playlist.initSegmentUrl, headers)
+                    out.write(initBytes)
+                    totalBytesWritten += initBytes.size
+                    initWritten = true
+                }
+
+                var newSegmentsInPoll = 0
+                for (seg in playlist.segments) {
+                    currentCoroutineContext().ensureActive()
+                    if (seenSegmentUrls.contains(seg.url)) continue
+                    seenSegmentUrls.add(seg.url)
+                    if (seenSegmentUrls.size > 512) {
+                        seenSegmentUrls.iterator().let { it.next(); it.remove() }
+                    }
+
+                    val keyBytes = seg.keyUri?.let { uri ->
+                        keyCache.getOrPut(uri) { fetchBytes(uri, headers) }
+                    }
+                    val ivBytes = if (keyBytes != null) buildHlsIv(seg.keyIvHex, seg.index) else null
+                    val raw = fetchBytes(seg.url, headers)
+                    val data = if (keyBytes != null && ivBytes != null) {
+                        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(ivBytes))
+                        cipher.doFinal(raw)
+                    } else {
+                        raw
+                    }
+                    out.write(data)
+                    out.flush()
+                    totalBytesWritten += data.size
+                    recordedDurationSec += seg.durationSec
+                    newSegmentsInPoll++
+
+                    onProgress(
+                        DownloadProgressSnapshot(
+                            downloadedBytes = totalBytesWritten,
+                            totalBytes = -1L,
+                            speedBytesPerSec = 0L,
+                            chunks = listOf(ChunkSegment(0, 0L, totalBytesWritten.coerceAtLeast(1L) - 1L, totalBytesWritten, active = true))
+                        )
+                    )
+
+                    if (durationLimitSec > 0L) {
+                        val wallElapsedSec = (System.currentTimeMillis() - startMs) / 1000L
+                        if (recordedDurationSec >= durationLimitSec || wallElapsedSec >= durationLimitSec) {
+                            return@use
+                        }
+                    }
+                }
+
+                if (!playlist.isLive) break
+                if (durationLimitSec > 0L) {
+                    val wallElapsedSec = (System.currentTimeMillis() - startMs) / 1000L
+                    if (recordedDurationSec >= durationLimitSec || wallElapsedSec >= durationLimitSec) break
+                }
+
+                emptyPolls = if (newSegmentsInPoll == 0) emptyPolls + 1 else 0
+                if (emptyPolls >= 30) break
+
+                val waitMs = pollIntervalMsOverride ?: ((playlist.targetDurationSec * 500L).coerceIn(1500L, 6000L))
+                delay(waitMs)
+            }
+        }
+
+        val finalSize = outputFile.length()
+        onProgress(
+            DownloadProgressSnapshot(
+                downloadedBytes = finalSize,
+                totalBytes = finalSize,
+                speedBytesPerSec = 0L,
+                chunks = listOf(ChunkSegment(0, 0L, (finalSize - 1L).coerceAtLeast(0L), finalSize, active = false))
+            )
+        )
     }
 
     suspend fun downloadDash(

@@ -184,6 +184,9 @@ class MainActivity : ComponentActivity() {
                         onQualityChange = viewModel::updateDialogQuality,
                         onSubtitlesChange = viewModel::updateDialogSubtitles,
                         onPlaylistChange = viewModel::updateDialogPlaylist,
+                        onLiveDurationChange = viewModel::updateDialogLiveDurationMinutes,
+                        onExpectedHashChange = viewModel::updateDialogExpectedHash,
+                        onHashAlgorithmChange = viewModel::updateDialogHashAlgorithm,
                         onStartNow = { viewModel.submitDownload(startPaused = false) },
                         onQueuePaused = { viewModel.submitDownload(startPaused = true) }
                     )

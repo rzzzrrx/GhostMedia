@@ -49,7 +49,10 @@ data class AddDialogState(
     val deleteVideoAfterConvert: Boolean = false,
     val selectedQuality: StreamQualityOption? = null,
     val downloadSubtitles: Boolean = false,
-    val downloadPlaylist: Boolean = false
+    val downloadPlaylist: Boolean = false,
+    val liveDurationLimitMinutes: String = "",
+    val expectedHash: String = "",
+    val hashAlgorithm: String = "AUTO"
 )
 
 data class ConverterScreenState(
@@ -153,6 +156,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _addDialog.value = _addDialog.value.copy(downloadPlaylist = enabled)
     }
 
+    fun updateDialogLiveDurationMinutes(minutes: String) {
+        _addDialog.value = _addDialog.value.copy(liveDurationLimitMinutes = minutes.filter { it.isDigit() })
+    }
+
+    fun updateDialogExpectedHash(hash: String) {
+        _addDialog.value = _addDialog.value.copy(expectedHash = hash)
+    }
+
+    fun updateDialogHashAlgorithm(alg: String) {
+        _addDialog.value = _addDialog.value.copy(hashAlgorithm = alg)
+    }
+
     fun probeCurrentUrl() {
         val state = _addDialog.value
         if (state.url.isBlank()) return
@@ -184,6 +199,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _addDialog.value
         if (state.url.isBlank()) return
         val chosenQuality = state.selectedQuality
+        val limitSec = (state.liveDurationLimitMinutes.toLongOrNull() ?: 0L) * 60L
         orchestrator.enqueueFromOptions(
             EnqueueOptions(
                 url = state.url.trim(),
@@ -202,7 +218,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     selectedQualityLabel = chosenQuality?.label,
                     selectedAudioUrl = chosenQuality?.audioUrl,
                     downloadSubtitles = state.downloadSubtitles,
-                    downloadPlaylist = state.downloadPlaylist
+                    downloadPlaylist = state.downloadPlaylist,
+                    liveDurationLimitSec = limitSec,
+                    expectedHash = state.expectedHash.trim().takeIf { it.isNotEmpty() },
+                    expectedHashAlgorithm = state.hashAlgorithm
                 )
             )
         )
