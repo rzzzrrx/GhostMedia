@@ -118,7 +118,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val settings: StateFlow<AppSettings> = settingsRepo.settings
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     val standaloneConversion: StateFlow<StandaloneConversionState> = orchestrator.standaloneConversion
 
@@ -467,9 +467,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             customFolderUri = state.customFolderUri
         )
         val category = inferDialogCategory(state)
-        viewModelScope.launch {
-            settingsRepo.updateLastFolder(category, state.customFolderUri)
-        }
+        orchestrator.rememberLastFolder(category, state.customFolderUri)
 
         if (state.isBatchMode) {
             val urls = state.selectedBatchUrls

@@ -1,19 +1,14 @@
 package com.ghostmedia.downloader
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import com.ghostmedia.downloader.ui.MainViewModel
 import com.ghostmedia.downloader.ui.components.AddDownloadDialog
 import com.ghostmedia.downloader.ui.theme.GhostMediaTheme
@@ -21,8 +16,9 @@ import com.ghostmedia.downloader.util.IntentDownloadParser
 
 /**
  * Transparent dialog-themed activity for browser-triggered downloads.
- * Floats directly over the calling browser without opening the full app
- * unless the user explicitly taps "View downloads".
+ * Floats directly over the calling browser, enqueues/starts the download
+ * in the background, and finishes immediately so the user stays in the browser.
+ * Full GhostMedia app opens only when the user taps "View downloads" on the notification.
  */
 class QuickAddDownloadActivity : ComponentActivity() {
 
@@ -32,21 +28,20 @@ class QuickAddDownloadActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         if (!applyIntent(intent)) {
-            finish()
+            finishPopup()
             return
         }
 
         setContent {
             GhostMediaTheme(darkTheme = true) {
                 val addDialog by viewModel.addDialog.collectAsState()
-                var submittedStatus by remember { mutableStateOf<String?>(null) }
 
                 if (addDialog.isVisible) {
                     AddDownloadDialog(
                         state = addDialog,
                         onDismiss = {
                             viewModel.closeAddDialog()
-                            finish()
+                            finishPopup()
                         },
                         onBatchModeChange = viewModel::updateDialogBatchMode,
                         onBatchTextChange = viewModel::updateDialogBatchText,
@@ -77,36 +72,21 @@ class QuickAddDownloadActivity : ComponentActivity() {
                         onFolderChange = viewModel::updateDialogFolderUri,
                         onStartNow = {
                             viewModel.submitDownload(startPaused = false)
-                            submittedStatus = "Download started"
+                            Toast.makeText(
+                                this@QuickAddDownloadActivity,
+                                "Download started in background",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            finishPopup()
                         },
                         onQueuePaused = {
                             viewModel.submitDownload(startPaused = true)
-                            submittedStatus = "Added to queue"
-                        }
-                    )
-                } else if (submittedStatus != null) {
-                    AlertDialog(
-                        onDismissRequest = { finish() },
-                        title = { Text(submittedStatus ?: "Download ready") },
-                        text = {
-                            Text("You can continue browsing or open GhostMedia to view downloads.")
-                        },
-                        confirmButton = {
-                            Button(onClick = {
-                                startActivity(
-                                    Intent(this@QuickAddDownloadActivity, MainActivity::class.java).apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                                    }
-                                )
-                                finish()
-                            }) {
-                                Text("View downloads")
-                            }
-                        },
-                        dismissButton = {
-                            TextButton(onClick = { finish() }) {
-                                Text("Done")
-                            }
+                            Toast.makeText(
+                                this@QuickAddDownloadActivity,
+                                "Added to queue",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            finishPopup()
                         }
                     )
                 }
@@ -118,7 +98,22 @@ class QuickAddDownloadActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (!applyIntent(intent)) {
+            finishPopup()
+        }
+    }
+
+    private fun finishPopup() {
+        if (isFinishing || isDestroyed) return
+        if (isTaskRoot) {
+            finishAndRemoveTask()
+        } else {
             finish()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
         }
     }
 

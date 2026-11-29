@@ -8,6 +8,7 @@ import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.AudioConversionRequest
 import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ChunkSegment
+import com.ghostmedia.downloader.data.model.DownloadCategory
 import com.ghostmedia.downloader.data.model.DownloadStatus
 import com.ghostmedia.downloader.data.model.MediaProbeInfo
 import com.ghostmedia.downloader.data.model.ProtocolDownloadConfig
@@ -146,12 +147,20 @@ class DownloadOrchestrator(
         }
     }
 
+    fun rememberLastFolder(category: DownloadCategory, folderUri: String?) {
+        scope.launch {
+            settingsRepository.updateLastFolder(category, folderUri)
+        }
+    }
+
     fun enqueueFromOptions(options: EnqueueOptions) {
         scope.launch {
             val settings = settingsRepository.settings.first()
             enqueueSingleOptions(options, settings)
             if (!options.startPaused) {
                 scheduleNextQueuedTasks()
+            } else {
+                runCatching { TransferForegroundService.showQueuedNotification(context, 1) }
             }
         }
     }
@@ -176,6 +185,8 @@ class DownloadOrchestrator(
             }
             if (!template.startPaused) {
                 scheduleNextQueuedTasks()
+            } else {
+                runCatching { TransferForegroundService.showQueuedNotification(context, uniqueUrls.size) }
             }
         }
     }
