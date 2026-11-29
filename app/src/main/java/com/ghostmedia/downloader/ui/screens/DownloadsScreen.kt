@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.DownloadStatus
+import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.util.ClipboardDetectionResult
 import com.ghostmedia.downloader.util.MediaStoreHelper
 import kotlinx.serialization.json.Json
@@ -406,10 +407,11 @@ private fun DownloadItemCard(
     val isPaused = task.status == DownloadStatus.PAUSED
     val isFailed = task.status == DownloadStatus.FAILED
 
-    val fileIcon = remember(task.fileName) {
+    val fileIcon = remember(task.fileName, task.sourceType) {
         val lower = task.fileName.lowercase()
         when {
-            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") || lower.endsWith(".mov") -> Icons.Default.VideoFile
+            task.sourceType == SourceType.YTDLP ||
+                lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") || lower.endsWith(".mov") -> Icons.Default.VideoFile
             lower.endsWith(".mp3") || lower.endsWith(".flac") || lower.endsWith(".m4a") || lower.endsWith(".wav") || lower.endsWith(".ogg") -> Icons.Default.AudioFile
             else -> Icons.Default.InsertDriveFile
         }
@@ -504,7 +506,7 @@ private fun DownloadItemCard(
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
                         color = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
+                        maxLines = if (isFailed) 4 else 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )

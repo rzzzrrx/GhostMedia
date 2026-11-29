@@ -47,6 +47,8 @@ import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.data.model.TaskProxyMode
+import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
+import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.ui.AddDialogState
 import com.ghostmedia.downloader.util.MediaStoreHelper
 
@@ -199,6 +201,8 @@ fun AddDownloadDialog(
                         }
                     }
                 } else {
+                    val isVideoSite = LinkResolver.isYtDlpUrl(state.url)
+
                     OutlinedTextField(
                         value = state.url,
                         onValueChange = onUrlChange,
@@ -208,37 +212,44 @@ fun AddDownloadDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(
-                            onClick = onProbe,
-                            enabled = !state.isProbing && state.url.isNotBlank()
+                    if (isVideoSite) {
+                        AssistChip(
+                            onClick = {},
+                            label = { Text("yt-dlp • Single-pass resolve & download") }
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (state.isProbing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            Text(if (state.isProbing) "Resolving..." else "Fetch File Info")
-                        }
-
-                        if (state.resolvedItems.isNotEmpty()) {
-                            val first = state.resolvedItems.first()
-                            val displayBytes = state.selectedQuality?.estimatedSizeBytes?.takeIf { it > 0L }
-                                ?: first.totalBytes
-                            AssistChip(
-                                onClick = {},
-                                label = {
-                                    Text(
-                                        "${first.sourceType.name} • ${MediaStoreHelper.formatBytes(displayBytes)}"
+                            OutlinedButton(
+                                onClick = onProbe,
+                                enabled = !state.isProbing && state.url.isNotBlank()
+                            ) {
+                                if (state.isProbing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
                                     )
+                                    Spacer(Modifier.width(8.dp))
                                 }
-                            )
+                                Text(if (state.isProbing) "Resolving..." else "Fetch File Info")
+                            }
+
+                            if (state.resolvedItems.isNotEmpty()) {
+                                val first = state.resolvedItems.first()
+                                val displayBytes = state.selectedQuality?.estimatedSizeBytes?.takeIf { it > 0L }
+                                    ?: first.totalBytes
+                                AssistChip(
+                                    onClick = {},
+                                    label = {
+                                        Text(
+                                            "${first.sourceType.name} • ${MediaStoreHelper.formatBytes(displayBytes)}"
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
 
@@ -261,7 +272,15 @@ fun AddDownloadDialog(
                     OutlinedTextField(
                         value = state.editableFileName,
                         onValueChange = onFileNameChange,
-                        label = { Text("File name (optional override)") },
+                        label = {
+                            Text(
+                                if (isVideoSite) {
+                                    "File name (optional override — auto from video title)"
+                                } else {
+                                    "File name (optional override)"
+                                }
+                            )
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -306,16 +325,23 @@ fun AddDownloadDialog(
                         )
                     }
 
-                    val qualities = state.resolvedItems.firstOrNull()?.availableQualities.orEmpty()
+                    val qualities = if (isVideoSite) {
+                        YtDlpEngine.defaultQualityPresets()
+                    } else {
+                        state.resolvedItems.firstOrNull()?.availableQualities.orEmpty()
+                    }
                     if (qualities.isNotEmpty()) {
-                        Text("Stream Quality", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            text = if (isVideoSite) "Quality Preset (yt-dlp)" else "Stream Quality",
+                            style = MaterialTheme.typography.labelMedium
+                        )
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             qualities.forEach { q ->
                                 FilterChip(
-                                    selected = state.selectedQuality?.id == q.id,
+                                    selected = (state.selectedQuality?.id ?: qualities.first().id) == q.id,
                                     onClick = { onQualityChange(q) },
                                     label = { Text(q.label) }
                                 )
@@ -323,10 +349,6 @@ fun AddDownloadDialog(
                         }
                     }
 
-                    val isVideoSite = state.url.contains("youtube.com", ignoreCase = true) ||
-                        state.url.contains("youtu.be", ignoreCase = true) ||
-                        state.url.contains("bilibili.com", ignoreCase = true) ||
-                        state.url.contains("b23.tv", ignoreCase = true)
                     if (isVideoSite) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -465,6 +487,7 @@ fun AddDownloadDialog(
                     }
                 }
 
+                val isYtDlpInput = !state.isBatchMode && LinkResolver.isYtDlpUrl(state.url)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -472,7 +495,13 @@ fun AddDownloadDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (state.threadCount <= 0) {
+                            text = if (isYtDlpInput) {
+                                if (state.threadCount <= 0) {
+                                    "Concurrent Fragments: Auto (4)"
+                                } else {
+                                    "Concurrent Fragments: ${state.threadCount}"
+                                }
+                            } else if (state.threadCount <= 0) {
                                 "Connections (Threads): Auto"
                             } else {
                                 "Connections (Threads): ${state.threadCount}"
@@ -486,7 +515,9 @@ fun AddDownloadDialog(
                         )
                     }
                     Text(
-                        text = if (state.threadCount <= 0) {
+                        text = if (isYtDlpInput) {
+                            "Uses yt-dlp --concurrent-fragments (bandwidth prober disabled for YT/Bilibili)"
+                        } else if (state.threadCount <= 0) {
                             "Probes host & bandwidth; adjusts threads automatically"
                         } else {
                             "Manual override (tap Auto to restore automatic scaling)"
@@ -495,7 +526,7 @@ fun AddDownloadDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Slider(
-                        value = (if (state.threadCount <= 0) 8 else state.threadCount).toFloat(),
+                        value = (if (state.threadCount <= 0) 4 else state.threadCount).toFloat(),
                         onValueChange = { onThreadsChange(it.toInt().coerceIn(1, 16)) },
                         valueRange = 1f..16f,
                         steps = 14

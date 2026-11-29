@@ -81,6 +81,7 @@ class MainActivity : ComponentActivity() {
                 val standaloneConversion by viewModel.standaloneConversion.collectAsState()
                 val clipboardDetection by viewModel.clipboardDetection.collectAsState()
                 val proxyFeedback by viewModel.proxyFeedback.collectAsState()
+                val ytDlpState by viewModel.ytDlpState.collectAsState()
 
                 Scaffold(
                     containerColor = MaterialTheme.colorScheme.surface,
@@ -190,6 +191,7 @@ class MainActivity : ComponentActivity() {
                             AppTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
                                 proxyFeedback = proxyFeedback,
+                                ytDlpState = ytDlpState,
                                 onThreadsChange = viewModel::setDefaultThreads,
                                 onMaxConcurrentChange = viewModel::setMaxConcurrent,
                                 onSpeedLimitChange = viewModel::setSpeedLimitKb,
@@ -199,7 +201,8 @@ class MainActivity : ComponentActivity() {
                                 onDeleteAfterConvertChange = viewModel::setDeleteAfterConvert,
                                 onGlobalProxyChange = viewModel::setGlobalProxy,
                                 onAutoDetectProxy = viewModel::autoDetectGlobalProxy,
-                                onClipboardDetectionChange = viewModel::setClipboardDetectionEnabled
+                                onClipboardDetectionChange = viewModel::setClipboardDetectionEnabled,
+                                onUpdateYtDlpNightly = viewModel::updateYtDlpNightly
                             )
                         }
                     }

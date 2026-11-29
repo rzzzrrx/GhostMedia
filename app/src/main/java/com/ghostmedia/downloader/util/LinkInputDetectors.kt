@@ -1,6 +1,7 @@
 package com.ghostmedia.downloader.util
 
 import com.ghostmedia.downloader.data.model.SourceType
+import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 
 data class BatchUrlItem(
@@ -35,10 +36,16 @@ object BatchUrlParser {
 
     fun parseBatchItems(rawText: String): List<BatchUrlItem> {
         return parseUrls(rawText).map { url ->
+            val sourceType = detectSourceType(url)
+            val suggestedName = if (sourceType == SourceType.YTDLP) {
+                YtDlpEngine.placeholderTitleForUrl(url)
+            } else {
+                LinkResolver.extractFileName(null, url, null)
+            }
             BatchUrlItem(
                 url = url,
-                suggestedFileName = LinkResolver.extractFileName(null, url, null),
-                sourceType = detectSourceType(url)
+                suggestedFileName = suggestedName,
+                sourceType = sourceType
             )
         }
     }
@@ -51,12 +58,7 @@ object BatchUrlParser {
             trimmed.contains("mega.nz/", ignoreCase = true) ||
                 trimmed.contains("mega.co.nz/", ignoreCase = true) -> SourceType.MEGA
             trimmed.contains("gofile.io/", ignoreCase = true) -> SourceType.GOFILE
-            trimmed.lowercase().let { lower ->
-                lower.contains("youtube.com/") ||
-                    lower.contains("youtu.be/") ||
-                    lower.contains("bilibili.com/") ||
-                    lower.contains("b23.tv/")
-            } -> SourceType.YTDLP
+            LinkResolver.isYtDlpUrl(trimmed) -> SourceType.YTDLP
             pathOnly.endsWith(".m3u8") -> SourceType.HLS
             pathOnly.endsWith(".mpd") -> SourceType.DASH
             else -> SourceType.DIRECT

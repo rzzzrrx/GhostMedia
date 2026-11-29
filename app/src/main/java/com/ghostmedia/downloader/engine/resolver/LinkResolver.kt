@@ -30,6 +30,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.net.URI
 import java.net.URLDecoder
 import java.security.MessageDigest
 
@@ -50,7 +51,6 @@ data class ResolvedMedia(
 
 class LinkResolver(
     private val httpClient: OkHttpClient,
-    private val ytDlpEngine: YtDlpEngine? = null,
     private val ftpEngine: FtpDownloadEngine = FtpDownloadEngine()
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -73,16 +73,19 @@ class LinkResolver(
             SourceType.HLS -> listOf(resolveHls(trimmed, customHeaders, userAgent, activeClient))
             SourceType.DASH -> listOf(resolveDash(trimmed, customHeaders, userAgent, activeClient))
             SourceType.YTDLP -> {
-                val engine = ytDlpEngine ?: throw LinkResolutionException(
-                    FailureCategory.RESOLVER_FAILED,
-                    "yt-dlp",
-                    "yt-dlp extractor is not configured"
-                )
-                engine.inspect(
-                    url = YtDlpEngine.normalizeYouTubeUrl(trimmed),
-                    includePlaylist = includePlaylist,
-                    proxyUrl = proxyConfig?.toProxyUrl(),
-                    httpClientOverride = activeClient
+                val normalized = YtDlpEngine.normalizeYouTubeUrl(trimmed)
+                listOf(
+                    ResolvedMedia(
+                        originalUrl = normalized,
+                        directUrl = normalized,
+                        fileName = YtDlpEngine.placeholderTitleForUrl(normalized),
+                        totalBytes = -1L,
+                        supportsRange = true,
+                        mimeType = "video/mp4",
+                        headers = emptyMap(),
+                        sourceType = SourceType.YTDLP,
+                        availableQualities = YtDlpEngine.defaultQualityPresets()
+                    )
                 )
             }
             SourceType.DIRECT -> listOf(resolveDirect(trimmed, customHeaders, userAgent, activeClient))
@@ -108,14 +111,6 @@ class LinkResolver(
 
     private fun isGoFileUrl(url: String): Boolean =
         url.contains("gofile.io/", ignoreCase = true)
-
-    private fun isYtDlpUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        return lower.contains("youtube.com/") ||
-            lower.contains("youtu.be/") ||
-            lower.contains("bilibili.com/") ||
-            lower.contains("b23.tv/")
-    }
 
     private suspend fun resolveFtp(url: String, proxyConfig: ProxyConfig? = null): ResolvedMedia {
         val target = FtpDownloadEngine.parseFtpUrl(url)
@@ -594,6 +589,26 @@ class LinkResolver(
             Regex("""filename\s*=\s*"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
 
         data class ParsedMegaLink(val fileId: String, val key: String)
+
+        fun isYtDlpUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            if (trimmed.isBlank()) return false
+            val host = runCatching { URI(trimmed).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+            if (!host.isNullOrBlank()) {
+                return host == "youtube.com" ||
+                    host.endsWith(".youtube.com") ||
+                    host == "youtu.be" ||
+                    host == "youtube-nocookie.com" ||
+                    host == "bilibili.com" ||
+                    host.endsWith(".bilibili.com") ||
+                    host == "b23.tv"
+            }
+            val lower = trimmed.lowercase()
+            return lower.contains("youtube.com/") ||
+                lower.contains("youtu.be/") ||
+                lower.contains("bilibili.com/") ||
+                lower.contains("b23.tv/")
+        }
 
         fun parseMegaUrl(url: String): ParsedMegaLink? {
             MEGA_FILE_REGEX.find(url)?.let {

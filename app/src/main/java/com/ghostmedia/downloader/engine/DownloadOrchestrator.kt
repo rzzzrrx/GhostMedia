@@ -27,6 +27,7 @@ import com.ghostmedia.downloader.engine.network.ProxyDetectionResult
 import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
 import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
 import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
+import com.ghostmedia.downloader.engine.protocol.YtDlpUpdateResult
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
 import com.ghostmedia.downloader.service.TransferForegroundService
@@ -108,6 +109,20 @@ class DownloadOrchestrator(
     suspend fun detectAutoProxy(): ProxyDetectionResult = withContext(Dispatchers.IO) {
         proxyAutoDetector.detect(probeLocalhost = true)
     }
+
+    suspend fun awaitYtDlpVersion(): String? {
+        val yt = ytDlpEngine ?: return null
+        runCatching { yt.ensureReady() }
+        return yt.getActiveVersion()
+    }
+
+    suspend fun updateYtDlpNightly(): Result<YtDlpUpdateResult> {
+        val yt = ytDlpEngine ?: return Result.failure(IllegalStateException("yt-dlp engine not initialized"))
+        return yt.updateToNightly()
+    }
+
+    private fun ytDlpStagingDir(taskId: String): File =
+        File(context.filesDir, "ytdlp_staging/$taskId")
 
     private fun resolveTaskNetwork(
         settings: AppSettings,
@@ -193,12 +208,47 @@ class DownloadOrchestrator(
 
     private suspend fun enqueueSingleOptions(options: EnqueueOptions, settings: AppSettings) {
         val taskId = UUID.randomUUID().toString()
+        val trimmedUrl = options.url.trim()
+        val detectedSource = linkResolver.detectSourceType(trimmedUrl)
+
+        if (detectedSource == SourceType.YTDLP) {
+            val normalizedUrl = YtDlpEngine.normalizeYouTubeUrl(trimmedUrl)
+            val displayName = options.customFileName
+                ?.takeIf { it.isNotBlank() }
+                ?.let { LinkResolver.sanitizeFileName(it) }
+                ?: YtDlpEngine.placeholderTitleForUrl(normalizedUrl)
+            val entity = DownloadTaskEntity(
+                id = taskId,
+                originalUrl = normalizedUrl,
+                resolvedUrl = null,
+                headersJson = json.encodeToString(options.customHeaders),
+                fileName = displayName,
+                mimeType = if (YtDlpEngine.isAudioOnlySelection(options.protocolConfig.selectedQualityId)) {
+                    "audio/mp4"
+                } else {
+                    "video/mp4"
+                },
+                sourceType = SourceType.YTDLP,
+                threadCount = options.threadCount,
+                status = if (options.startPaused) DownloadStatus.PAUSED else DownloadStatus.QUEUED,
+                outputFilePath = "",
+                autoConvertToAudio = options.autoConvertToAudio,
+                audioFormat = options.audioFormat,
+                audioBitrateKbps = options.audioBitrateKbps,
+                deleteVideoAfterConvert = options.deleteVideoAfterConvert,
+                protocolMetadataJson = json.encodeToString(options.protocolConfig)
+            )
+            dao.upsert(entity)
+            ensureForegroundServiceRunning()
+            return
+        }
+
         val placeholder = DownloadTaskEntity(
             id = taskId,
-            originalUrl = options.url.trim(),
+            originalUrl = trimmedUrl,
             headersJson = json.encodeToString(options.customHeaders),
-            fileName = LinkResolver.extractFileName(null, options.url.trim(), null),
-            sourceType = linkResolver.detectSourceType(options.url),
+            fileName = LinkResolver.extractFileName(null, trimmedUrl, null),
+            sourceType = detectedSource,
             threadCount = options.threadCount,
             status = DownloadStatus.RESOLVING,
             autoConvertToAudio = options.autoConvertToAudio,
@@ -289,9 +339,13 @@ class DownloadOrchestrator(
 
     fun pauseDownload(taskId: String) {
         scope.launch {
+            ytDlpEngine?.destroyTaskProcess(taskId)
             activeJobs.remove(taskId)?.cancelAndJoin()
             val task = dao.getById(taskId) ?: return@launch
-            if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.QUEUED) {
+            if (task.status == DownloadStatus.DOWNLOADING ||
+                task.status == DownloadStatus.QUEUED ||
+                task.status == DownloadStatus.RESOLVING
+            ) {
                 dao.update(
                     task.copy(
                         status = DownloadStatus.PAUSED,
@@ -312,9 +366,6 @@ class DownloadOrchestrator(
                     (err.contains("expired", ignoreCase = true) ||
                         err.contains("HTTP 403") ||
                         err.contains("HTTP 410"))
-                if (shouldRefreshLink && task.sourceType == SourceType.YTDLP) {
-                    ytDlpEngine?.invalidateCache(task.originalUrl)
-                }
                 dao.update(
                     task.copy(
                         status = DownloadStatus.QUEUED,
@@ -346,6 +397,23 @@ class DownloadOrchestrator(
             activeJobs.remove(taskId)?.cancelAndJoin()
             val existing = dao.getById(taskId) ?: return@launch
             if (existing.status != DownloadStatus.PAUSED && existing.status != DownloadStatus.FAILED) {
+                return@launch
+            }
+
+            if (LinkResolver.isYtDlpUrl(trimmedUrl)) {
+                val normalized = YtDlpEngine.normalizeYouTubeUrl(trimmedUrl)
+                dao.update(
+                    existing.copy(
+                        originalUrl = normalized,
+                        resolvedUrl = null,
+                        sourceType = SourceType.YTDLP,
+                        fileName = existing.fileName.ifBlank { YtDlpEngine.placeholderTitleForUrl(normalized) },
+                        status = DownloadStatus.QUEUED,
+                        errorMessage = null
+                    )
+                )
+                ensureForegroundServiceRunning()
+                scheduleNextQueuedTasks()
                 return@launch
             }
 
@@ -441,11 +509,13 @@ class DownloadOrchestrator(
 
     fun cancelAndDelete(taskId: String) {
         scope.launch {
+            ytDlpEngine?.destroyTaskProcess(taskId)
             activeJobs.remove(taskId)?.cancel()
             val task = dao.getById(taskId)
             if (task != null) {
                 runCatching {
                     if (task.outputFilePath.isNotBlank()) File(task.outputFilePath).delete()
+                    ytDlpStagingDir(taskId).deleteRecursively()
                 }
                 dao.deleteById(taskId)
             }
@@ -580,7 +650,7 @@ class DownloadOrchestrator(
             }.getOrDefault(ProtocolDownloadConfig())
             val (effectiveProxy, clientOverride) = resolveTaskNetwork(settings, protocolConfig)
 
-            if (currentTask.resolvedUrl.isNullOrBlank()) {
+            if (currentTask.sourceType != SourceType.YTDLP && currentTask.resolvedUrl.isNullOrBlank()) {
                 dao.update(currentTask.copy(status = DownloadStatus.RESOLVING))
                 val resolved = linkResolver.resolve(
                     url = currentTask.originalUrl,
@@ -611,7 +681,12 @@ class DownloadOrchestrator(
                 )
             }
 
-            dao.update(currentTask.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null))
+            val initialRunStatus = if (currentTask.sourceType == SourceType.YTDLP) {
+                DownloadStatus.RESOLVING
+            } else {
+                DownloadStatus.DOWNLOADING
+            }
+            dao.update(currentTask.copy(status = initialRunStatus, errorMessage = null))
 
             val headers = runCatching {
                 json.decodeFromString<Map<String, String>>(currentTask.headersJson)
@@ -621,7 +696,8 @@ class DownloadOrchestrator(
                 json.decodeFromString<List<ChunkSegment>>(currentTask.chunksJson)
             }.getOrDefault(emptyList())
 
-            val targetFile = File(currentTask.outputFilePath)
+            var targetFile = File(currentTask.outputFilePath)
+            val extraExportFiles = mutableListOf<File>()
 
             val onProgressSnapshot: suspend (DownloadProgressSnapshot) -> Unit = { snapshot ->
                 val now = System.currentTimeMillis()
@@ -678,18 +754,65 @@ class DownloadOrchestrator(
                 }
                 SourceType.YTDLP -> {
                     val yt = ytDlpEngine ?: throw IllegalStateException("yt-dlp engine not initialized")
-                    yt.download(
+                    val stagingDir = ytDlpStagingDir(taskId)
+                    val customName = currentTask.fileName.takeUnless {
+                        it == YtDlpEngine.placeholderTitleForUrl(currentTask.originalUrl)
+                    }
+                    val ytResult = yt.download(
+                        taskId = taskId,
                         originalUrl = currentTask.originalUrl,
-                        outputFile = targetFile,
+                        stagingDir = stagingDir,
+                        customFileName = customName,
                         threadCount = currentTask.threadCount,
-                        selectedFormatId = protocolConfig.selectedQualityId,
+                        selectedQualityId = protocolConfig.selectedQualityId,
                         downloadSubtitles = protocolConfig.downloadSubtitles,
                         downloadPlaylist = protocolConfig.downloadPlaylist,
                         speedLimitKbPerSec = settings.speedLimitKbPerSec,
                         proxyUrl = effectiveProxy.toProxyUrl(),
-                        httpClientOverride = clientOverride,
                         knownTotalBytes = currentTask.totalBytes,
+                        onTitleDiscovered = { discoveredName ->
+                            val row = dao.getById(taskId) ?: currentTask
+                            dao.update(row.copy(fileName = discoveredName))
+                        },
+                        onDownloadStarted = {
+                            val row = dao.getById(taskId) ?: currentTask
+                            if (row.status == DownloadStatus.RESOLVING) {
+                                dao.update(row.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null))
+                            }
+                        },
                         onProgress = onProgressSnapshot
+                    )
+
+                    val movedMediaFiles = ytResult.mediaFiles.map { srcFile ->
+                        val guessedMime = LinkResolver.guessMimeFromFileName(srcFile.name)
+                        val fileCat = LinkResolver.classifyCategory(srcFile.name, guessedMime)
+                        val destDir = MediaStoreHelper.getAppDownloadDir(context, fileCat)
+                        val destFile = uniqueFile(destDir, srcFile.name)
+                        moveOrCopyFile(srcFile, destFile)
+                        destFile
+                    }
+                    val primaryMoved = movedMediaFiles.maxByOrNull { it.length() }
+                        ?: throw IllegalStateException("No finalized media file produced by yt-dlp")
+                    targetFile = primaryMoved
+                    extraExportFiles.addAll(movedMediaFiles.filter { it.absolutePath != primaryMoved.absolutePath })
+
+                    val primaryParent = primaryMoved.parentFile
+                    if (primaryParent != null) {
+                        ytResult.subtitleFiles.forEach { subSrc ->
+                            val subDest = uniqueFile(primaryParent, subSrc.name)
+                            moveOrCopyFile(subSrc, subDest)
+                        }
+                    }
+                    stagingDir.deleteRecursively()
+
+                    val finalMime = LinkResolver.guessMimeFromFileName(primaryMoved.name) ?: "video/mp4"
+                    val latestBeforeExport = dao.getById(taskId) ?: currentTask
+                    dao.update(
+                        latestBeforeExport.copy(
+                            fileName = primaryMoved.name,
+                            mimeType = finalMime,
+                            outputFilePath = primaryMoved.absolutePath
+                        )
                     )
                 }
                 SourceType.DIRECT, SourceType.GOFILE, SourceType.MEGA -> {
@@ -750,32 +873,37 @@ class DownloadOrchestrator(
             }
 
             // Export video/file to custom folder if chosen, otherwise public MediaStore Downloads/GhostMedia/{Videos,Musics,Others}
-            val category = LinkResolver.classifyCategory(latest.fileName, latest.mimeType)
             val latestProtocolConfig = runCatching {
                 json.decodeFromString<ProtocolDownloadConfig>(latest.protocolMetadataJson)
             }.getOrNull()
             val customFolderUri = latestProtocolConfig?.customFolderUri
-            val exportedCustom = if (!customFolderUri.isNullOrBlank()) {
-                MediaStoreHelper.exportToTreeUri(
-                    context = context,
-                    sourceFile = targetFile,
-                    treeUriString = customFolderUri,
-                    mimeType = latest.mimeType ?: "application/octet-stream"
-                ) != null
-            } else {
-                false
-            }
-            if (!exportedCustom) {
-                MediaStoreHelper.publishToMediaStore(
-                    context = context,
-                    sourceFile = targetFile,
-                    mimeType = latest.mimeType ?: "application/octet-stream",
-                    isAudio = false,
-                    category = category
-                )
+            (listOf(targetFile) + extraExportFiles).forEach { fileToExport ->
+                val fileMime = LinkResolver.guessMimeFromFileName(fileToExport.name)
+                    ?: latest.mimeType
+                    ?: "application/octet-stream"
+                val fileCategory = LinkResolver.classifyCategory(fileToExport.name, fileMime)
+                val exportedCustom = if (!customFolderUri.isNullOrBlank()) {
+                    MediaStoreHelper.exportToTreeUri(
+                        context = context,
+                        sourceFile = fileToExport,
+                        treeUriString = customFolderUri,
+                        mimeType = fileMime
+                    ) != null
+                } else {
+                    false
+                }
+                if (!exportedCustom) {
+                    MediaStoreHelper.publishToMediaStore(
+                        context = context,
+                        sourceFile = fileToExport,
+                        mimeType = fileMime,
+                        isAudio = false,
+                        category = fileCategory
+                    )
+                }
             }
 
-            if (latest.autoConvertToAudio) {
+            if (latest.autoConvertToAudio && LinkResolver.isLikelyVideoFile(latest.fileName, latest.mimeType)) {
                 runConversionForTask(latest)
             } else {
                 dao.update(
@@ -869,6 +997,14 @@ class DownloadOrchestrator(
         val intent = Intent(context, TransferForegroundService::class.java)
         runCatching {
             ContextCompat.startForegroundService(context, intent)
+        }
+    }
+
+    private fun moveOrCopyFile(source: File, destination: File) {
+        destination.parentFile?.mkdirs()
+        if (!source.renameTo(destination)) {
+            source.copyTo(destination, overwrite = true)
+            source.delete()
         }
     }
 

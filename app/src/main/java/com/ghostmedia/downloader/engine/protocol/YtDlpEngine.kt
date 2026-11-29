@@ -1,47 +1,36 @@
 package com.ghostmedia.downloader.engine.protocol
 
 import android.content.Context
-import com.arthenica.ffmpegkit.FFmpegKit
-import com.arthenica.ffmpegkit.ReturnCode
+import android.util.Log
 import com.ghostmedia.downloader.data.model.ChunkSegment
-import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.engine.FailureCategory
 import com.ghostmedia.downloader.engine.LinkResolutionException
-import com.ghostmedia.downloader.engine.download.ChunkHttpException
 import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
-import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
-import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
-import java.io.IOException
 import java.net.URI
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class YtDlpExecResult(
     val out: String,
@@ -55,720 +44,561 @@ internal data class ParsedYtDlpProgress(
     val speedBytesPerSec: Long
 )
 
-private data class StreamProbeResult(
-    val totalBytes: Long,
-    val supportsRange: Boolean
+data class YtDlpUpdateResult(
+    val updated: Boolean,
+    val statusLabel: String,
+    val activeVersion: String?
 )
 
-private data class InspectCacheKey(
-    val requestUrl: String,
-    val includePlaylist: Boolean,
-    val proxyUrl: String
+data class YtDlpDownloadResult(
+    val primaryFile: File,
+    val mediaFiles: List<File>,
+    val subtitleFiles: List<File>
 )
 
-private data class CachedInspectEntry(
-    val mediaList: List<ResolvedMedia>,
-    val parsedEntry: ParsedYtEntry?,
-    val cachedAtMs: Long
-)
-
-internal data class ParsedYtFormat(
-    val formatId: String?,
-    val url: String?,
-    val ext: String?,
-    val vcodec: String?,
-    val acodec: String?,
-    val protocol: String?,
-    val width: Int,
-    val height: Int,
-    val tbrKbps: Double,
-    val abrKbps: Double,
-    val fileSizeBytes: Long,
-    val httpHeaders: Map<String, String>
+enum class YtDlpQualityPreset(
+    val id: String,
+    val label: String,
+    val formatSelector: String,
+    val isAudioOnly: Boolean = false
 ) {
-    val isDirectHttpStream: Boolean
-        get() {
-            val streamUrl = url ?: return false
-            val proto = protocol?.lowercase().orEmpty()
-            return !streamUrl.contains(".m3u8", ignoreCase = true) &&
-                !streamUrl.contains(".mpd", ignoreCase = true) &&
-                proto != "m3u8_native" &&
-                proto != "http_dash_segments"
-        }
+    BEST("best", "Best", "bestvideo+bestaudio/best"),
+    P1080("1080p", "1080p", "bestvideo[height<=1080]+bestaudio/best[height<=1080]"),
+    P720("720p", "720p", "bestvideo[height<=720]+bestaudio/best[height<=720]"),
+    P480("480p", "480p", "bestvideo[height<=480]+bestaudio/best[height<=480]"),
+    AUDIO_ONLY("bestaudio", "Audio Only", "bestaudio/best", isAudioOnly = true);
 
-    val hasVideo: Boolean
-        get() = !vcodec.isNullOrBlank() && !vcodec.equals("none", ignoreCase = true)
-
-    val hasAudio: Boolean
-        get() = !acodec.isNullOrBlank() && !acodec.equals("none", ignoreCase = true)
-}
-
-internal data class ParsedYtEntry(
-    val title: String?,
-    val ext: String?,
-    val url: String?,
-    val webpageUrl: String?,
-    val fileSizeBytes: Long,
-    val formats: List<ParsedYtFormat>
-)
-
-internal enum class YtDlpUpdateStatus {
-    UPDATED,
-    ALREADY_UP_TO_DATE
+    fun toQualityOption(): StreamQualityOption = StreamQualityOption(
+        id = id,
+        label = label,
+        url = id,
+        extension = if (isAudioOnly) "m4a" else "mp4"
+    )
 }
 
 /**
- * yt-dlp powered extractor/downloader for YouTube, Bilibili, and compatible video sites.
- * Prefers feeding direct stream URLs into [SegmentedDownloadEngine] for IDM multi-thread speed
- * and uses built-in [FFmpegKit] for lossless video + audio + subtitle muxing.
+ * Pure single-pass yt-dlp engine backed by `youtubedl-android` (`:library`, `:common`, `:ffmpeg`).
+ * Resolves metadata, downloads media/fragments with `--concurrent-fragments`, and merges streams
+ * in a single `YoutubeDL.execute(...)` invocation.
  */
 class YtDlpEngine(
     private val context: Context,
-    private val httpClient: OkHttpClient,
-    private val segmentedEngine: SegmentedDownloadEngine,
-    private val cacheTtlMs: Long = DEFAULT_INSPECT_CACHE_TTL_MS,
+    private val readyDeferred: CompletableDeferred<Unit> = CompletableDeferred<Unit>().apply { complete(Unit) },
     private val clockMs: () -> Long = System::currentTimeMillis,
-    private val inspectExecutor: ((YoutubeDLRequest) -> YtDlpExecResult)? = null
+    private val resolutionTimeoutMs: Long = DEFAULT_RESOLUTION_TIMEOUT_MS,
+    private val logger: (isError: Boolean, message: String) -> Unit = { isError, message ->
+        runCatching {
+            if (isError) Log.e(LOG_TAG, message) else Log.d(LOG_TAG, message)
+        }
+    },
+    private val requestExecutor: ((
+        request: YoutubeDLRequest,
+        processId: String,
+        callback: (Float, Long, String) -> Unit
+    ) -> YtDlpExecResult)? = null,
+    private val processDestroyer: (String) -> Boolean = { pid ->
+        runCatching { YoutubeDL.getInstance().destroyProcessById(pid) }.getOrDefault(false)
+    },
+    private val versionProvider: (Context) -> String? = { ctx ->
+        runCatching { YoutubeDL.getInstance().version(ctx.applicationContext) }.getOrNull()
+    }
 ) {
-    private val initMutex = Mutex()
-    private val updateMutex = Mutex()
-    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val inspectCache = ConcurrentHashMap<InspectCacheKey, CachedInspectEntry>()
+    private val execScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeProcesses = ConcurrentHashMap<String, String>()
 
-    @Volatile
-    private var initialized = false
+    suspend fun ensureReady() {
+        readyDeferred.await()
+    }
 
-    @Volatile
-    private var lastUpdateCheckMs = 0L
+    fun getActiveVersion(): String? = versionProvider(context.applicationContext)
 
-    @Volatile
-    private var updatedThisSession = false
-
-    suspend fun ensureInitialized(httpClientOverride: OkHttpClient? = null) {
-        if (inspectExecutor != null) {
-            initialized = true
-            return
-        }
-        if (!initialized) {
-            initMutex.withLock {
-                if (!initialized) {
-                    withContext(Dispatchers.IO) {
-                        YoutubeDL.getInstance().init(context.applicationContext)
-                    }
-                    initialized = true
-                }
+    suspend fun updateToNightly(): Result<YtDlpUpdateResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureReady()
+            val appCtx = context.applicationContext
+            val status = YoutubeDL.getInstance().updateYoutubeDL(appCtx, YoutubeDL.UpdateChannel.NIGHTLY)
+            val version = getActiveVersion()
+            val updated = status == YoutubeDL.UpdateStatus.DONE
+            val label = when (status) {
+                YoutubeDL.UpdateStatus.DONE -> "Updated yt-dlp to ${version ?: "latest Nightly"}"
+                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Already up to date (${version ?: "bundled"})"
+                else -> "Update check finished (${version ?: "bundled"})"
             }
-        }
-        val appContext = context.applicationContext
-        val currentVersion = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
-        val binaryReady = !currentVersion.isNullOrBlank() && ytdlpBinaryFile(appContext).exists()
-        if (binaryReady) {
-            // Run periodic 24h update check in the background so inspect() never stalls on GitHub API
-            val lastCheck = readLastUpdateCheckMs(appContext)
-            if (clockMs() - lastCheck >= UPDATE_CHECK_INTERVAL_MS) {
-                backgroundScope.launch {
-                    maybeUpdateYtDlp(httpClientOverride = httpClientOverride, force = false)
-                }
-            }
-        } else {
-            maybeUpdateYtDlp(httpClientOverride = httpClientOverride, force = false)
-        }
-    }
-
-    private fun readLastUpdateCheckMs(appContext: Context): Long {
-        if (lastUpdateCheckMs > 0L) return lastUpdateCheckMs
-        val persisted = runCatching {
-            appContext.getSharedPreferences(YTDLP_SHARED_PREFS, Context.MODE_PRIVATE)
-                .getLong(PREF_LAST_UPDATE_CHECK_MS, 0L)
-        }.getOrDefault(0L)
-        if (persisted > 0L) lastUpdateCheckMs = persisted
-        return persisted
-    }
-
-    private suspend fun maybeUpdateYtDlp(
-        httpClientOverride: OkHttpClient? = null,
-        force: Boolean = false
-    ): Boolean = updateMutex.withLock {
-        if (inspectExecutor != null) return@withLock false
-        val now = clockMs()
-        val appContext = context.applicationContext
-        val prefs = appContext.getSharedPreferences(YTDLP_SHARED_PREFS, Context.MODE_PRIVATE)
-        val currentVersion = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
-        val lastCheck = readLastUpdateCheckMs(appContext)
-        val shouldCheck = force ||
-            currentVersion.isNullOrBlank() ||
-            (now - lastCheck >= UPDATE_CHECK_INTERVAL_MS)
-        if (!shouldCheck) return@withLock false
-
-        lastUpdateCheckMs = now
-        prefs.edit().putLong(PREF_LAST_UPDATE_CHECK_MS, now).apply()
-        val client = httpClientOverride ?: httpClient
-        val binaryFile = ytdlpBinaryFile(appContext)
-        return@withLock runCatching {
-            val status = updateYtDlpBinary(
-                httpClient = client,
-                targetBinary = binaryFile,
-                currentVersion = currentVersion,
-                releasesApiUrl = YTDLP_LATEST_RELEASE_API
-            ) { tag, name ->
-                prefs.edit()
-                    .putString(PREF_DLP_VERSION, tag)
-                    .putString(PREF_DLP_VERSION_NAME, name)
-                    .apply()
-            }
-            if (status == YtDlpUpdateStatus.UPDATED) {
-                updatedThisSession = true
-            }
-            status == YtDlpUpdateStatus.UPDATED
-        }.getOrDefault(false)
-    }
-
-    fun invalidateCache(url: String? = null) {
-        if (url.isNullOrBlank()) {
-            inspectCache.clear()
-            return
-        }
-        val normalized = normalizeYouTubeUrl(url)
-        val stripped = stripPlaylistParamsForSingleVideo(normalized)
-        inspectCache.keys.removeIf { key ->
-            key.requestUrl == normalized || key.requestUrl == stripped
-        }
-    }
-
-    private fun getCachedEntry(
-        requestUrl: String,
-        includePlaylist: Boolean,
-        proxyUrl: String?
-    ): CachedInspectEntry? {
-        if (cacheTtlMs <= 0L) return null
-        val key = InspectCacheKey(requestUrl, includePlaylist, proxyUrl.orEmpty())
-        val entry = inspectCache[key] ?: return null
-        if (clockMs() - entry.cachedAtMs >= cacheTtlMs) {
-            inspectCache.remove(key, entry)
-            return null
-        }
-        return entry
-    }
-
-    private fun putCachedEntry(
-        requestUrl: String,
-        includePlaylist: Boolean,
-        proxyUrl: String?,
-        mediaList: List<ResolvedMedia>,
-        parsedEntry: ParsedYtEntry?
-    ) {
-        if (cacheTtlMs <= 0L || mediaList.isEmpty()) return
-        val now = clockMs()
-        if (inspectCache.size >= MAX_CACHE_ENTRIES) {
-            inspectCache.entries.removeIf { now - it.value.cachedAtMs >= cacheTtlMs }
-            if (inspectCache.size >= MAX_CACHE_ENTRIES) {
-                val oldest = inspectCache.entries.minByOrNull { it.value.cachedAtMs }?.key
-                if (oldest != null) inspectCache.remove(oldest)
-            }
-        }
-        val key = InspectCacheKey(requestUrl, includePlaylist, proxyUrl.orEmpty())
-        inspectCache[key] = CachedInspectEntry(
-            mediaList = mediaList,
-            parsedEntry = parsedEntry,
-            cachedAtMs = now
-        )
-    }
-
-    suspend fun inspect(
-        url: String,
-        includePlaylist: Boolean = false,
-        proxyUrl: String? = null,
-        httpClientOverride: OkHttpClient? = null
-    ): List<ResolvedMedia> = withContext(Dispatchers.IO) {
-        val normalizedUrl = normalizeYouTubeUrl(url)
-        val effectiveUrl = if (includePlaylist) normalizedUrl else stripPlaylistParamsForSingleVideo(normalizedUrl)
-        getCachedEntry(effectiveUrl, includePlaylist, proxyUrl)?.let { cached ->
-            return@withContext cached.mediaList
-        }
-        try {
-            ensureInitialized(httpClientOverride)
-            executeInspectWithRetry(
-                effectiveUrl = effectiveUrl,
-                includePlaylist = includePlaylist,
-                proxyUrl = proxyUrl,
-                httpClientOverride = httpClientOverride
+            logger(false, "Nightly update status=$status version=$version")
+            YtDlpUpdateResult(
+                updated = updated,
+                statusLabel = label,
+                activeVersion = version
             )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (lre: LinkResolutionException) {
-            throw lre
-        } catch (t: Throwable) {
-            val ver = runCatching { YoutubeDL.getInstance().version(context.applicationContext) }.getOrNull()
-            throw LinkResolutionException(
-                category = FailureCategory.RESOLVER_FAILED,
-                sourceLabel = "yt-dlp",
-                message = formatYtDlpError(t, ver),
-                cause = t
-            )
+        }.onFailure { err ->
+            logger(true, "Nightly update failed: ${err.message}")
         }
     }
 
-    private suspend fun executeInspectWithRetry(
-        effectiveUrl: String,
-        includePlaylist: Boolean,
-        proxyUrl: String?,
-        httpClientOverride: OkHttpClient?
-    ): List<ResolvedMedia> {
-        return try {
-            runInspectOnce(effectiveUrl, includePlaylist, proxyUrl)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            if (!updatedThisSession && maybeUpdateYtDlp(httpClientOverride = httpClientOverride, force = true)) {
-                runInspectOnce(effectiveUrl, includePlaylist, proxyUrl)
-            } else {
-                throw t
-            }
-        }
-    }
-
-    private fun executeRequest(req: YoutubeDLRequest): YtDlpExecResult {
-        inspectExecutor?.let { return it(req) }
-        val response = YoutubeDL.getInstance().execute(req, null, null)
-        return YtDlpExecResult(
-            out = response.out.orEmpty(),
-            err = response.err.orEmpty(),
-            exitCode = response.exitCode
-        )
-    }
-
-    private fun runInspectOnce(
-        effectiveUrl: String,
-        includePlaylist: Boolean,
-        proxyUrl: String?
-    ): List<ResolvedMedia> {
-        var response: YtDlpExecResult
-        var rawJson: String
-        if (!includePlaylist) {
-            val compactReq = buildInspectRequest(
-                effectiveUrl = effectiveUrl,
-                includePlaylist = false,
-                proxyUrl = proxyUrl,
-                useCompactPrint = true
-            )
-            response = executeRequest(compactReq)
-            rawJson = response.out.trim()
-
-            // If --print produced empty/non-JSON output without an extraction ERROR:, fall back to --dump-single-json
-            val hasCompactJson = rawJson.lineSequence().any { it.trim().startsWith("{") }
-            val hasExplicitError = response.err.lineSequence().any { it.trim().startsWith("ERROR:", ignoreCase = true) }
-            if (!hasCompactJson && !hasExplicitError) {
-                val fallbackReq = buildInspectRequest(
-                    effectiveUrl = effectiveUrl,
-                    includePlaylist = false,
-                    proxyUrl = proxyUrl,
-                    useCompactPrint = false
-                )
-                response = executeRequest(fallbackReq)
-                rawJson = response.out.trim()
-            }
-        } else {
-            val playlistReq = buildInspectRequest(
-                effectiveUrl = effectiveUrl,
-                includePlaylist = true,
-                proxyUrl = proxyUrl,
-                useCompactPrint = false
-            )
-            response = executeRequest(playlistReq)
-            rawJson = response.out.trim()
-        }
-
-        if (rawJson.isBlank()) {
-            val errDetail = extractMeaningfulErrorText(response.err).ifBlank {
-                "yt-dlp returned empty metadata (exitCode=${response.exitCode})"
-            }
-            throw IOException(errDetail)
-        }
-        val mediaList = parseInspectResponse(
-            jsonText = rawJson,
-            requestedUrl = effectiveUrl,
-            includePlaylist = includePlaylist
-        )
-        if (mediaList.isEmpty()) {
-            throw IOException("yt-dlp returned no playable media entries for $effectiveUrl")
-        }
-        val parsedEntry = if (!includePlaylist) parseSingleEntryFromJson(rawJson) else null
-        putCachedEntry(
-            requestUrl = effectiveUrl,
-            includePlaylist = includePlaylist,
-            proxyUrl = proxyUrl,
-            mediaList = mediaList,
-            parsedEntry = parsedEntry
-        )
-        return mediaList
-    }
-
-    private fun fetchSingleEntryForDownload(
-        effectiveUrl: String,
-        proxyUrl: String?
-    ): ParsedYtEntry? {
-        val compactReq = buildInspectRequest(
-            effectiveUrl = effectiveUrl,
-            includePlaylist = false,
-            proxyUrl = proxyUrl,
-            useCompactPrint = true
-        )
-        val firstResp = runCatching { executeRequest(compactReq) }.getOrNull()
-        val firstParsed = firstResp?.out?.let(::parseSingleEntryFromJson)
-        if (firstParsed != null && firstParsed.formats.isNotEmpty()) {
-            val mediaList = listOf(buildResolvedMedia(firstParsed, effectiveUrl))
-            putCachedEntry(effectiveUrl, false, proxyUrl, mediaList, firstParsed)
-            return firstParsed
-        }
-        val fallbackReq = buildInspectRequest(
-            effectiveUrl = effectiveUrl,
-            includePlaylist = false,
-            proxyUrl = proxyUrl,
-            useCompactPrint = false
-        )
-        val fallbackResp = runCatching { executeRequest(fallbackReq) }.getOrNull()
-        return fallbackResp?.out?.let(::parseSingleEntryFromJson)?.also { parsed ->
-            val mediaList = listOf(buildResolvedMedia(parsed, effectiveUrl))
-            putCachedEntry(effectiveUrl, false, proxyUrl, mediaList, parsed)
-        }
+    fun destroyTaskProcess(taskId: String): Boolean {
+        val processId = activeProcesses[taskId] ?: return false
+        logger(false, "Destroying yt-dlp processId=$processId for taskId=$taskId")
+        return processDestroyer(processId)
     }
 
     suspend fun download(
+        taskId: String,
         originalUrl: String,
-        outputFile: File,
-        threadCount: Int,
-        selectedFormatId: String?,
-        downloadSubtitles: Boolean,
-        downloadPlaylist: Boolean,
-        speedLimitKbPerSec: Int,
+        stagingDir: File,
+        customFileName: String? = null,
+        threadCount: Int = 0,
+        selectedQualityId: String? = null,
+        downloadSubtitles: Boolean = false,
+        downloadPlaylist: Boolean = false,
+        speedLimitKbPerSec: Int = 0,
         proxyUrl: String? = null,
-        httpClientOverride: OkHttpClient? = null,
         knownTotalBytes: Long = -1L,
+        onTitleDiscovered: suspend (String) -> Unit = {},
+        onDownloadStarted: suspend () -> Unit = {},
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
-    ) = withContext(Dispatchers.IO) {
+    ): YtDlpDownloadResult = withContext(Dispatchers.IO) {
         val normalizedUrl = normalizeYouTubeUrl(originalUrl)
-        val effectiveUrl = if (downloadPlaylist) normalizedUrl else stripPlaylistParamsForSingleVideo(normalizedUrl)
+        val effectiveUrl = if (downloadPlaylist) {
+            normalizedUrl
+        } else {
+            stripPlaylistParamsForSingleVideo(normalizedUrl)
+        }
+        val processId = "yt_${taskId}_${UUID.randomUUID().toString().take(8)}"
+        val capturedLines = Collections.synchronizedList(mutableListOf<String>())
+        val timedOut = AtomicBoolean(false)
+
         try {
-            ensureInitialized(httpClientOverride)
-            outputFile.parentFile?.mkdirs()
+            ensureReady()
+            stagingDir.mkdirs()
 
-            // Try direct segmented extraction first for single videos without playlist expansion
-            if (!downloadPlaylist) {
-                val cachedEntry = getCachedEntry(effectiveUrl, includePlaylist = false, proxyUrl = proxyUrl)?.parsedEntry
-                var entry = cachedEntry ?: fetchSingleEntryForDownload(effectiveUrl, proxyUrl)
-                var usedCachedEntry = cachedEntry != null
+            val outputTemplate = buildOutputTemplate(
+                stagingDir = stagingDir,
+                customFileName = customFileName,
+                downloadPlaylist = downloadPlaylist
+            )
+            val dlReq = buildDownloadRequest(
+                effectiveUrl = effectiveUrl,
+                outputTemplate = outputTemplate,
+                threadCount = threadCount,
+                selectedQualityId = selectedQualityId,
+                downloadSubtitles = downloadSubtitles,
+                downloadPlaylist = downloadPlaylist,
+                speedLimitKbPerSec = speedLimitKbPerSec,
+                proxyUrl = proxyUrl
+            )
 
-                for (attempt in 0..1) {
-                    val formats = entry?.formats.orEmpty()
-                    val chosen = if (!selectedFormatId.isNullOrBlank()) {
-                        formats.firstOrNull { it.formatId == selectedFormatId && !it.url.isNullOrBlank() }
-                    } else {
-                        pickBestDirectCombinedOrVideo(formats)
-                    }
+            logger(
+                false,
+                "Starting single-pass yt-dlp taskId=$taskId processId=$processId url=$effectiveUrl playlist=$downloadPlaylist proxy=${if (proxyUrl.isNullOrBlank()) "DIRECT" else proxyUrl}"
+            )
 
-                    val videoUrl = chosen?.url
-                    val preferM4aAudio = chosen != null &&
-                        (chosen.ext.equals("mp4", ignoreCase = true) || outputFile.extension.equals("mp4", ignoreCase = true))
-                    val chosenAudio = if (chosen != null && !chosen.hasAudio) {
-                        pickBestAudio(formats, preferM4a = preferM4aAudio)
-                    } else {
-                        null
-                    }
-
-                    if (!videoUrl.isNullOrBlank() && chosen.isDirectHttpStream) {
-                        try {
-                            executeDirectSegmentedDownload(
-                                effectiveUrl = effectiveUrl,
-                                outputFile = outputFile,
-                                chosen = chosen,
-                                chosenAudio = chosenAudio,
-                                threadCount = threadCount,
-                                downloadSubtitles = downloadSubtitles,
-                                speedLimitKbPerSec = speedLimitKbPerSec,
-                                proxyUrl = proxyUrl,
-                                httpClientOverride = httpClientOverride,
-                                onProgress = onProgress
-                            )
-                            return@withContext
-                        } catch (httpErr: ChunkHttpException) {
-                            val isExpiredLink = httpErr.statusCode == 403 || httpErr.statusCode == 410
-                            if (usedCachedEntry && isExpiredLink && attempt == 0) {
-                                invalidateCache(effectiveUrl)
-                                entry = fetchSingleEntryForDownload(effectiveUrl, proxyUrl)
-                                usedCachedEntry = false
-                                continue
-                            }
-                            throw httpErr
-                        }
-                    }
-                    break
-                }
-            }
-
-            // Fallback to direct yt-dlp execution (handles playlists, live/manifest formats, etc.)
-            val outTemplate = if (downloadPlaylist) {
-                File(outputFile.parentFile, "%(playlist_index)02d - %(title)s.%(ext)s").absolutePath
-            } else {
-                outputFile.absolutePath
-            }
-            val dlReq = YoutubeDLRequest(effectiveUrl).apply {
-                if (!selectedFormatId.isNullOrBlank()) {
-                    addOption("-f", selectedFormatId)
-                } else {
-                    addOption("-f", "best[ext=mp4]/best")
-                }
-                if (downloadPlaylist) addOption("--yes-playlist") else addOption("--no-playlist")
-                if (downloadSubtitles) {
-                    addOption("--write-subs")
-                    addOption("--write-auto-subs")
-                }
-                if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
-                addOption("-o", outTemplate)
-            }
+            val lastOutputAtMs = AtomicLong(clockMs())
+            val enteredDownloadPhase = AtomicBoolean(false)
+            val notifiedDownloadStart = AtomicBoolean(false)
+            var lastDiscoveredName: String? = null
             var lastSampleTimeMs = clockMs()
             var lastSampleBytes = 0L
             var lastKnownSpeed = 0L
-            YoutubeDL.getInstance().execute(dlReq, null) { progress, _, line ->
-                val parsedLine = parseYtDlpProgressLine(line)
-                val pctFraction = (progress.coerceIn(0f, 100f) / 100.0)
-                val total = parsedLine?.totalBytes?.takeIf { it > 0L } ?: knownTotalBytes
-                val downloaded = when {
-                    parsedLine != null && parsedLine.downloadedBytes > 0L -> parsedLine.downloadedBytes
-                    total > 0L -> (total * pctFraction).toLong()
-                    else -> 0L
-                }
-                val speed = parsedLine?.speedBytesPerSec?.takeIf { it > 0L } ?: run {
-                    val now = clockMs()
-                    val elapsedMs = now - lastSampleTimeMs
-                    val delta = (downloaded - lastSampleBytes).coerceAtLeast(0L)
-                    if (elapsedMs >= 300L && delta > 0L) {
-                        lastSampleTimeMs = now
-                        lastSampleBytes = downloaded
-                        (delta * 1000L) / elapsedMs
-                    } else {
-                        lastKnownSpeed
-                    }
-                }
-                lastKnownSpeed = speed
-                if (downloaded > 0L || total > 0L) {
-                    runBlocking {
-                        onProgress(
-                            DownloadProgressSnapshot(
-                                downloadedBytes = downloaded,
-                                totalBytes = total,
-                                speedBytesPerSec = speed,
-                                chunks = if (total > 0L) {
-                                    listOf(ChunkSegment(0, 0L, (total - 1L).coerceAtLeast(0L), downloaded, active = progress < 100f))
-                                } else {
-                                    emptyList()
-                                }
-                            )
+
+            activeProcesses[taskId] = processId
+            val watchdogJob = execScope.launch {
+                val pollIntervalMs = minOf(1000L, (resolutionTimeoutMs / 4L).coerceAtLeast(25L))
+                while (isActive && !enteredDownloadPhase.get()) {
+                    delay(pollIntervalMs)
+                    if (!enteredDownloadPhase.get() && (clockMs() - lastOutputAtMs.get()) >= resolutionTimeoutMs) {
+                        timedOut.set(true)
+                        logger(
+                            true,
+                            "[$processId] Resolution timed out after ${resolutionTimeoutMs}ms; destroying process"
                         )
+                        processDestroyer(processId)
+                        break
                     }
                 }
             }
-            if (!downloadPlaylist && outputFile.exists() && outputFile.length() > 0L) {
-                val size = outputFile.length()
-                onProgress(
-                    DownloadProgressSnapshot(
-                        downloadedBytes = size,
-                        totalBytes = size,
-                        speedBytesPerSec = 0L,
-                        chunks = listOf(ChunkSegment(0, 0L, (size - 1L).coerceAtLeast(0L), size, active = false))
+
+            val execResult = try {
+                executeCancellable(dlReq, processId) { progress, _, line ->
+                    lastOutputAtMs.set(clockMs())
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty()) {
+                        val isErrorLine = trimmed.startsWith("ERROR:", ignoreCase = true)
+                        logger(isErrorLine, "[$processId] $trimmed")
+                        synchronized(capturedLines) {
+                            capturedLines.add(trimmed)
+                            if (capturedLines.size > MAX_CAPTURED_LOG_LINES) {
+                                capturedLines.removeAt(0)
+                            }
+                        }
+
+                        extractDestinationFileName(trimmed)?.let { discoveredName ->
+                            if (discoveredName != lastDiscoveredName && customFileName.isNullOrBlank()) {
+                                lastDiscoveredName = discoveredName
+                                runBlocking { onTitleDiscovered(discoveredName) }
+                            }
+                        }
+                    }
+
+                    val hasDownloadLine = trimmed.startsWith("[download]", ignoreCase = true) ||
+                        trimmed.startsWith("[Merger]", ignoreCase = true) ||
+                        trimmed.startsWith("[ExtractAudio]", ignoreCase = true) ||
+                        progress > 0f
+                    if (hasDownloadLine) {
+                        enteredDownloadPhase.set(true)
+                        if (notifiedDownloadStart.compareAndSet(false, true)) {
+                            runBlocking { onDownloadStarted() }
+                        }
+                    }
+
+                    val parsedLine = parseYtDlpProgressLine(trimmed)
+                    val pctFraction = progress.coerceIn(0f, 100f) / 100.0
+                    val total = parsedLine?.totalBytes?.takeIf { it > 0L } ?: knownTotalBytes
+                    val downloaded = when {
+                        parsedLine != null && parsedLine.downloadedBytes > 0L -> parsedLine.downloadedBytes
+                        total > 0L && progress > 0f -> (total * pctFraction).toLong()
+                        else -> 0L
+                    }
+                    val speed = parsedLine?.speedBytesPerSec?.takeIf { it > 0L } ?: run {
+                        val now = clockMs()
+                        val elapsedMs = now - lastSampleTimeMs
+                        val delta = (downloaded - lastSampleBytes).coerceAtLeast(0L)
+                        if (elapsedMs >= 300L && delta > 0L) {
+                            lastSampleTimeMs = now
+                            lastSampleBytes = downloaded
+                            (delta * 1000L) / elapsedMs
+                        } else {
+                            lastKnownSpeed
+                        }
+                    }
+                    lastKnownSpeed = speed
+
+                    if (downloaded > 0L || total > 0L) {
+                        runBlocking {
+                            onProgress(
+                                DownloadProgressSnapshot(
+                                    downloadedBytes = downloaded,
+                                    totalBytes = total,
+                                    speedBytesPerSec = speed,
+                                    chunks = if (total > 0L) {
+                                        listOf(
+                                            ChunkSegment(
+                                                id = 0,
+                                                startByte = 0L,
+                                                endByte = (total - 1L).coerceAtLeast(0L),
+                                                currentOffset = downloaded,
+                                                active = progress < 100f
+                                            )
+                                        )
+                                    } else {
+                                        emptyList()
+                                    }
+                                )
+                            )
+                        }
+                    }
+                }
+            } finally {
+                watchdogJob.cancel()
+            }
+
+            if (timedOut.get()) {
+                val msg = buildFailureMessage(
+                    fallback = "Timed out while resolving stream (${resolutionTimeoutMs / 1000L}s)",
+                    stderr = execResult.err,
+                    capturedLines = capturedLines,
+                    ytdlpVersion = getActiveVersion()
+                )
+                throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "yt-dlp", msg)
+            }
+
+            if (execResult.exitCode != 0) {
+                val msg = buildFailureMessage(
+                    fallback = "yt-dlp exited with code ${execResult.exitCode}",
+                    stderr = execResult.err,
+                    capturedLines = capturedLines,
+                    ytdlpVersion = getActiveVersion()
+                )
+                logger(true, "[$processId] Failed exitCode=${execResult.exitCode}: $msg")
+                throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "yt-dlp", msg)
+            }
+
+            val allFiles = stagingDir.listFiles()?.filter { it.isFile && it.length() > 0L }.orEmpty()
+            val subtitleFiles = allFiles
+                .filter { it.extension.lowercase() in SUBTITLE_EXTENSIONS }
+                .sortedBy { it.name }
+            val mediaFiles = allFiles
+                .filter { file ->
+                    val ext = file.extension.lowercase()
+                    ext !in TEMP_EXTENSIONS && ext !in SUBTITLE_EXTENSIONS
+                }
+                .sortedBy { it.name }
+
+            val primaryFile = mediaFiles.maxByOrNull { it.length() }
+            if (primaryFile == null) {
+                val msg = buildFailureMessage(
+                    fallback = "yt-dlp finished without producing an output file",
+                    stderr = execResult.err,
+                    capturedLines = capturedLines,
+                    ytdlpVersion = getActiveVersion()
+                )
+                logger(true, "[$processId] Missing output file: $msg")
+                throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "yt-dlp", msg)
+            }
+
+            val finalSize = primaryFile.length()
+            onProgress(
+                DownloadProgressSnapshot(
+                    downloadedBytes = finalSize,
+                    totalBytes = finalSize,
+                    speedBytesPerSec = 0L,
+                    chunks = listOf(
+                        ChunkSegment(
+                            id = 0,
+                            startByte = 0L,
+                            endByte = (finalSize - 1L).coerceAtLeast(0L),
+                            currentOffset = finalSize,
+                            active = false
+                        )
                     )
                 )
-            }
+            )
+
+            YtDlpDownloadResult(
+                primaryFile = primaryFile,
+                mediaFiles = mediaFiles,
+                subtitleFiles = subtitleFiles
+            )
         } catch (ce: CancellationException) {
+            if (timedOut.get()) {
+                val msg = buildFailureMessage(
+                    fallback = "Timed out while resolving stream (${resolutionTimeoutMs / 1000L}s)",
+                    stderr = "",
+                    capturedLines = capturedLines,
+                    ytdlpVersion = getActiveVersion()
+                )
+                throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "yt-dlp", msg, ce)
+            }
+            logger(false, "[$processId] Cancelled by user/task")
+            processDestroyer(processId)
             throw ce
         } catch (lre: LinkResolutionException) {
             throw lre
         } catch (t: Throwable) {
-            invalidateCache(effectiveUrl)
-            val ver = runCatching { YoutubeDL.getInstance().version(context.applicationContext) }.getOrNull()
-            throw LinkResolutionException(
-                category = FailureCategory.RESOLVER_FAILED,
-                sourceLabel = "yt-dlp",
-                message = formatYtDlpError(t, ver),
-                cause = t
-            )
-        }
-    }
-
-    private suspend fun executeDirectSegmentedDownload(
-        effectiveUrl: String,
-        outputFile: File,
-        chosen: ParsedYtFormat,
-        chosenAudio: ParsedYtFormat?,
-        threadCount: Int,
-        downloadSubtitles: Boolean,
-        speedLimitKbPerSec: Int,
-        proxyUrl: String?,
-        httpClientOverride: OkHttpClient?,
-        onProgress: suspend (DownloadProgressSnapshot) -> Unit
-    ) {
-        val activeClient = httpClientOverride ?: httpClient
-        val videoUrl = chosen.url ?: throw IOException("Missing direct video stream URL")
-        val videoHeaders = chosen.httpHeaders
-        val audioUrl = chosenAudio?.url
-        val audioHeaders = chosenAudio?.httpHeaders?.takeIf { it.isNotEmpty() } ?: videoHeaders
-
-        val videoProbe = probeDirectHttpStream(videoUrl, videoHeaders, activeClient)
-        val audioProbe = if (audioUrl != null) {
-            probeDirectHttpStream(audioUrl, audioHeaders, activeClient)
-        } else {
-            null
-        }
-
-        val estVideoTotal = videoProbe.totalBytes.takeIf { it > 0L } ?: chosen.fileSizeBytes
-        val estAudioTotal = audioProbe?.totalBytes?.takeIf { it > 0L } ?: (chosenAudio?.fileSizeBytes ?: 0L)
-        val combinedTotalBytes = if (audioUrl != null && estVideoTotal > 0L && estAudioTotal > 0L) {
-            estVideoTotal + estAudioTotal
-        } else {
-            estVideoTotal
-        }
-
-        val tempDir = File(outputFile.parentFile, ".yt_${System.currentTimeMillis()}").apply { mkdirs() }
-        try {
-            val videoTarget = if (audioUrl != null) File(tempDir, "v_stream.${chosen.ext ?: "mp4"}") else outputFile
-            segmentedEngine.download(
-                directUrl = videoUrl,
-                headers = videoHeaders,
-                outputFile = videoTarget,
-                totalBytes = videoProbe.totalBytes,
-                supportsRange = videoProbe.supportsRange,
-                threadCount = threadCount,
-                existingChunks = emptyList(),
-                speedLimitKbPerSec = speedLimitKbPerSec,
-                httpClientOverride = activeClient
-            ) { snap ->
-                if (audioUrl != null && combinedTotalBytes > 0L) {
-                    onProgress(
-                        snap.copy(
-                            totalBytes = combinedTotalBytes.coerceAtLeast(snap.downloadedBytes)
-                        )
-                    )
-                } else {
-                    onProgress(snap)
-                }
-            }
-
-            if (audioUrl != null) {
-                val actualVideoBytes = videoTarget.length().coerceAtLeast(0L)
-                val totalDuringAudio = if (estAudioTotal > 0L) actualVideoBytes + estAudioTotal else combinedTotalBytes
-                val audioTarget = File(tempDir, "a_stream.${chosenAudio?.ext ?: "m4a"}")
-                segmentedEngine.download(
-                    directUrl = audioUrl,
-                    headers = audioHeaders,
-                    outputFile = audioTarget,
-                    totalBytes = audioProbe?.totalBytes ?: -1L,
-                    supportsRange = audioProbe?.supportsRange ?: false,
-                    threadCount = threadCount,
-                    existingChunks = emptyList(),
-                    speedLimitKbPerSec = speedLimitKbPerSec,
-                    httpClientOverride = activeClient
-                ) { audioSnap ->
-                    val totalDown = actualVideoBytes + audioSnap.downloadedBytes
-                    val reportedTotal = totalDuringAudio.takeIf { it > 0L }?.coerceAtLeast(totalDown) ?: totalDown
-                    onProgress(
-                        DownloadProgressSnapshot(
-                            downloadedBytes = totalDown,
-                            totalBytes = reportedTotal,
-                            speedBytesPerSec = audioSnap.speedBytesPerSec,
-                            chunks = audioSnap.chunks
-                        )
-                    )
-                }
-
-                val muxArgs = arrayOf(
-                    "-y",
-                    "-i", videoTarget.absolutePath,
-                    "-i", audioTarget.absolutePath,
-                    "-c", "copy",
-                    outputFile.absolutePath
+            if (timedOut.get()) {
+                val msg = buildFailureMessage(
+                    fallback = "Timed out while resolving stream (${resolutionTimeoutMs / 1000L}s)",
+                    stderr = t.message.orEmpty(),
+                    capturedLines = capturedLines,
+                    ytdlpVersion = getActiveVersion()
                 )
-                val session = FFmpegKit.executeWithArguments(muxArgs)
-                if (!ReturnCode.isSuccess(session.returnCode) || !outputFile.exists()) {
-                    throw IOException("FFmpeg mux failed for YouTube/Bilibili streams: ${session.failStackTrace ?: session.output?.takeLast(300).orEmpty()}")
-                }
+                throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "yt-dlp", msg, t)
             }
-
-            if (downloadSubtitles) {
-                runCatching {
-                    val subDir = outputFile.parentFile ?: tempDir
-                    val subReq = YoutubeDLRequest(effectiveUrl).apply {
-                        addOption("--skip-download")
-                        addOption("--write-subs")
-                        addOption("--write-auto-subs")
-                        addOption("--sub-format", "srt/vtt/best")
-                        addOption("--no-playlist")
-                        if (!proxyUrl.isNullOrBlank()) addOption("--proxy", proxyUrl)
-                        addOption("-o", File(subDir, "${outputFile.nameWithoutExtension}.%(ext)s").absolutePath)
-                    }
-                    YoutubeDL.getInstance().execute(subReq, null)
-                }
-            }
-
-            val size = outputFile.length()
-            onProgress(
-                DownloadProgressSnapshot(
-                    downloadedBytes = size,
-                    totalBytes = size,
-                    speedBytesPerSec = 0L,
-                    chunks = listOf(ChunkSegment(0, 0L, (size - 1L).coerceAtLeast(0L), size, active = false))
-                )
+            val msg = buildFailureMessage(
+                fallback = null,
+                stderr = t.message.orEmpty(),
+                capturedLines = capturedLines,
+                ytdlpVersion = getActiveVersion(),
+                throwable = t
             )
+            logger(true, "[$processId] Exception: $msg")
+            throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "yt-dlp", msg, t)
         } finally {
-            tempDir.deleteRecursively()
+            activeProcesses.remove(taskId, processId)
         }
     }
 
-    private fun probeDirectHttpStream(
-        url: String,
-        headers: Map<String, String>,
-        activeClient: OkHttpClient
-    ): StreamProbeResult {
-        var totalBytes = -1L
-        var supportsRange = false
-        val probeReq = Request.Builder().url(url).apply {
-            headers.forEach { (k, v) -> header(k, v) }
-            header("Range", "bytes=0-0")
-        }.build()
-        activeClient.newCall(probeReq).execute().use { resp ->
-            if (!resp.isSuccessful && resp.code != 206) {
-                throw ChunkHttpException(
-                    statusCode = resp.code,
-                    retryAfterMs = SegmentedDownloadEngine.parseRetryAfterMs(resp.header("Retry-After")),
-                    message = "HTTP ${resp.code} probing stream URL"
-                )
-            }
-            if (resp.code == 206) {
-                supportsRange = true
-                totalBytes = resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
-            } else if (resp.isSuccessful) {
-                totalBytes = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+    private suspend fun executeCancellable(
+        request: YoutubeDLRequest,
+        processId: String,
+        onLine: (Float, Long, String) -> Unit
+    ): YtDlpExecResult = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            logger(false, "[$processId] Coroutine cancelled; calling destroyProcessById")
+            processDestroyer(processId)
+        }
+        execScope.launch {
+            try {
+                val result = if (requestExecutor != null) {
+                    requestExecutor.invoke(request, processId, onLine)
+                } else {
+                    val response = YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
+                        onLine(progress, eta, line)
+                    }
+                    YtDlpExecResult(
+                        out = response.out.orEmpty(),
+                        err = response.err.orEmpty(),
+                        exitCode = response.exitCode
+                    )
+                }
+                if (cont.isActive) {
+                    cont.resume(result)
+                }
+            } catch (t: Throwable) {
+                if (cont.isActive) {
+                    cont.resumeWithException(t)
+                }
             }
         }
-        return StreamProbeResult(totalBytes = totalBytes, supportsRange = supportsRange)
     }
 
     companion object {
-        internal const val DEFAULT_INSPECT_CACHE_TTL_MS = 5L * 60L * 1000L
-        private const val MAX_CACHE_ENTRIES = 50
-        private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
-        private const val YTDLP_LATEST_RELEASE_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
-        private const val YTDLP_SHARED_PREFS = "youtubedl-android"
-        private const val PREF_DLP_VERSION = "dlpVersion"
-        private const val PREF_DLP_VERSION_NAME = "dlpVersionName"
-        private const val PREF_LAST_UPDATE_CHECK_MS = "lastUpdateCheckMs"
-        internal const val COMPACT_PRINT_TEMPLATE =
-            "%(.{id,title,fulltitle,ext,url,webpage_url,filesize,filesize_approx,formats.:.{format_id,url,ext,vcodec,acodec,protocol,width,height,tbr,abr,filesize,filesize_approx,http_headers}})j"
+        const val LOG_TAG = "YT_RESOLVE"
+        internal const val DEFAULT_CONCURRENT_FRAGMENTS = 4
+        internal const val DEFAULT_RESOLUTION_TIMEOUT_MS = 60_000L
+        private const val MAX_CAPTURED_LOG_LINES = 80
 
+        private val SUBTITLE_EXTENSIONS = setOf("srt", "vtt", "ass", "ssa", "lrc", "ttml")
+        private val TEMP_EXTENSIONS = setOf("part", "ytdl", "tmp")
         private val BARE_CLASS_NAME_REGEX = Regex("""^[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)+$""")
-        private val json = Json { ignoreUnknownKeys = true }
+        private val DESTINATION_PREFIX_REGEX = Regex(
+            """^\[(?:download|ExtractAudio)]\s+Destination:\s+(.+)$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val MERGER_REGEX = Regex(
+            """^\[Merger]\s+Merging formats into\s+"?(.+?)"?\s*$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val INTERMEDIATE_FORMAT_SUFFIX = Regex("""\.f\d+(\.[^.]+)$""")
+
+        fun defaultQualityPresets(): List<StreamQualityOption> =
+            YtDlpQualityPreset.entries.map { it.toQualityOption() }
+
+        fun resolveFormatSelector(selectedQualityId: String?): String {
+            if (selectedQualityId.isNullOrBlank()) {
+                return YtDlpQualityPreset.BEST.formatSelector
+            }
+            return YtDlpQualityPreset.entries
+                .firstOrNull { it.id.equals(selectedQualityId, ignoreCase = true) }
+                ?.formatSelector
+                ?: selectedQualityId
+        }
+
+        fun isAudioOnlySelection(selectedQualityId: String?): Boolean =
+            selectedQualityId.equals(YtDlpQualityPreset.AUDIO_ONLY.id, ignoreCase = true)
+
+        fun placeholderTitleForUrl(rawUrl: String): String {
+            val host = runCatching { URI(rawUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
+            return when {
+                host.contains("bilibili") || host.contains("b23.tv") -> "Bilibili Video"
+                host.contains("youtube") || host.contains("youtu.be") -> "YouTube Video"
+                else -> "Video Download"
+            }
+        }
+
+        internal fun buildOutputTemplate(
+            stagingDir: File,
+            customFileName: String?,
+            downloadPlaylist: Boolean
+        ): String {
+            if (!customFileName.isNullOrBlank()) {
+                val sanitized = LinkResolver.sanitizeFileName(customFileName)
+                val baseName = sanitized
+                    .replace(Regex("""\.(mp4|mkv|webm|mov|flv|m4a|mp3|opus|flac|wav|bin)$""", RegexOption.IGNORE_CASE), "")
+                    .ifBlank { "video" }
+                return File(stagingDir, "$baseName.%(ext)s").absolutePath
+            }
+            val pattern = if (downloadPlaylist) {
+                "%(playlist_index)02d - %(title).180B.%(ext)s"
+            } else {
+                "%(title).180B.%(ext)s"
+            }
+            return File(stagingDir, pattern).absolutePath
+        }
+
+        internal fun buildDownloadOptionPairs(
+            outputTemplate: String,
+            threadCount: Int,
+            selectedQualityId: String?,
+            downloadSubtitles: Boolean,
+            downloadPlaylist: Boolean,
+            speedLimitKbPerSec: Int,
+            proxyUrl: String?
+        ): List<Pair<String, String?>> = buildList {
+            add("--ignore-config" to null)
+            add("--newline" to null)
+            add("--force-ipv4" to null)
+            add("--socket-timeout" to "10")
+            add("--retries" to "2")
+            add("--extractor-retries" to "1")
+
+            val concurrentFragments = if (threadCount <= 0) {
+                DEFAULT_CONCURRENT_FRAGMENTS
+            } else {
+                threadCount.coerceIn(1, 16)
+            }
+            add("--concurrent-fragments" to concurrentFragments.toString())
+
+            if (downloadPlaylist) {
+                add("--yes-playlist" to null)
+            } else {
+                add("--no-playlist" to null)
+            }
+
+            if (!proxyUrl.isNullOrBlank()) {
+                add("--proxy" to proxyUrl)
+            } else {
+                add("--proxy" to "")
+            }
+
+            add("-f" to resolveFormatSelector(selectedQualityId))
+            if (!isAudioOnlySelection(selectedQualityId)) {
+                add("--merge-output-format" to "mp4")
+            }
+
+            if (speedLimitKbPerSec > 0) {
+                add("--limit-rate" to "${speedLimitKbPerSec}K")
+            }
+
+            if (downloadSubtitles) {
+                add("--write-subs" to null)
+                add("--write-auto-subs" to null)
+                add("--sub-format" to "srt/vtt/best")
+            }
+
+            add("-o" to outputTemplate)
+        }
+
+        internal fun buildDownloadRequest(
+            effectiveUrl: String,
+            outputTemplate: String,
+            threadCount: Int,
+            selectedQualityId: String?,
+            downloadSubtitles: Boolean,
+            downloadPlaylist: Boolean,
+            speedLimitKbPerSec: Int,
+            proxyUrl: String?
+        ): YoutubeDLRequest = YoutubeDLRequest(effectiveUrl).apply {
+            buildDownloadOptionPairs(
+                outputTemplate = outputTemplate,
+                threadCount = threadCount,
+                selectedQualityId = selectedQualityId,
+                downloadSubtitles = downloadSubtitles,
+                downloadPlaylist = downloadPlaylist,
+                speedLimitKbPerSec = speedLimitKbPerSec,
+                proxyUrl = proxyUrl
+            ).forEach { (flag, value) ->
+                if (value == null) addOption(flag) else addOption(flag, value)
+            }
+        }
+
+        internal fun extractDestinationFileName(line: String): String? {
+            val rawPath = MERGER_REGEX.find(line)?.groupValues?.getOrNull(1)
+                ?: DESTINATION_PREFIX_REGEX.find(line)?.groupValues?.getOrNull(1)
+                ?: return null
+            val cleanPath = rawPath.trim().trim('"')
+            val name = File(cleanPath).name.trim()
+            if (name.isBlank()) return null
+            val normalized = INTERMEDIATE_FORMAT_SUFFIX.replace(name, "$1")
+            return LinkResolver.sanitizeFileName(normalized)
+        }
 
         internal fun isYouTubeHost(rawUrl: String): Boolean {
             val host = runCatching { URI(rawUrl.trim()).host?.lowercase()?.removePrefix("www.") }.getOrNull() ?: return false
-            return host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" || host == "youtu.be"
+            return host == "youtube.com" ||
+                host == "m.youtube.com" ||
+                host == "music.youtube.com" ||
+                host == "youtu.be" ||
+                host == "youtube-nocookie.com"
         }
 
         /**
@@ -796,50 +626,6 @@ class YtDlpEngine(
             val fragment = uri.rawFragment?.takeIf { it.isNotBlank() }?.let { "#$it" }.orEmpty()
             val portPart = if (uri.port > 0) ":${uri.port}" else ""
             return "${uri.scheme ?: "https"}://${uri.host}$portPart${uri.rawPath.orEmpty()}$queryStr$fragment"
-        }
-
-        internal fun buildInspectOptionPairs(
-            effectiveUrl: String,
-            includePlaylist: Boolean,
-            proxyUrl: String?,
-            useCompactPrint: Boolean
-        ): List<Pair<String, String?>> = buildList {
-            add("--skip-download" to null)
-            add("--no-warnings" to null)
-            add("--ignore-config" to null)
-            if (includePlaylist) {
-                add("--yes-playlist" to null)
-            } else {
-                add("--no-playlist" to null)
-                add("--playlist-items" to "1")
-            }
-            if (isYouTubeHost(effectiveUrl)) {
-                add("--extractor-args" to "youtube:skip=translated_subs;player_skip=initial_data")
-            }
-            if (useCompactPrint && !includePlaylist) {
-                add("--print" to COMPACT_PRINT_TEMPLATE)
-            } else {
-                add("--dump-single-json" to null)
-            }
-            if (!proxyUrl.isNullOrBlank()) {
-                add("--proxy" to proxyUrl)
-            }
-        }
-
-        internal fun buildInspectRequest(
-            effectiveUrl: String,
-            includePlaylist: Boolean,
-            proxyUrl: String?,
-            useCompactPrint: Boolean
-        ): YoutubeDLRequest = YoutubeDLRequest(effectiveUrl).apply {
-            buildInspectOptionPairs(
-                effectiveUrl = effectiveUrl,
-                includePlaylist = includePlaylist,
-                proxyUrl = proxyUrl,
-                useCompactPrint = useCompactPrint
-            ).forEach { (flag, value) ->
-                if (value == null) addOption(flag) else addOption(flag, value)
-            }
         }
 
         /**
@@ -884,294 +670,25 @@ class YtDlpEngine(
             return "https://www.youtube.com/watch?$query$fragment"
         }
 
-        internal fun ytdlpBinaryFile(appContext: Context): File {
-            val baseDir = File(appContext.noBackupFilesDir, YoutubeDL.baseName)
-            val ytdlpDir = File(baseDir, YoutubeDL.ytdlpDirName)
-            return File(ytdlpDir, YoutubeDL.ytdlpBin)
-        }
-
-        internal fun updateYtDlpBinary(
-            httpClient: OkHttpClient,
-            targetBinary: File,
-            currentVersion: String?,
-            releasesApiUrl: String = YTDLP_LATEST_RELEASE_API,
-            minBinaryBytes: Long = 100_000L,
-            onVersionUpdated: (tag: String, name: String) -> Unit = { _, _ -> }
-        ): YtDlpUpdateStatus {
-            val metaReq = Request.Builder()
-                .url(releasesApiUrl)
-                .header("Accept", "application/vnd.github+json")
-                .build()
-            val releaseJson = httpClient.newCall(metaReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IOException("GitHub release check failed (HTTP ${resp.code})")
-                }
-                resp.body?.string() ?: throw IOException("Empty GitHub release response")
+        internal fun buildFailureMessage(
+            fallback: String?,
+            stderr: String,
+            capturedLines: List<String>,
+            ytdlpVersion: String?,
+            throwable: Throwable? = null
+        ): String {
+            val versionTag = ytdlpVersion?.takeIf { it.isNotBlank() } ?: "bundled"
+            val combinedLog = synchronized(capturedLines) {
+                (listOf(stderr) + capturedLines).filter { it.isNotBlank() }.joinToString("\n")
             }
-
-            val root = json.parseToJsonElement(releaseJson).jsonObject
-            val tagName = root["tag_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-            val releaseName = root["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { tagName }
-            if (tagName.isBlank()) {
-                throw IOException("Missing tag_name in yt-dlp release metadata")
+            val extracted = extractMeaningfulErrorText(combinedLog)
+            if (extracted.isNotBlank() && !isBareClassName(extracted)) {
+                return "yt-dlp ($versionTag): $extracted"
             }
-
-            if (tagName == currentVersion && targetBinary.exists() && targetBinary.length() >= minBinaryBytes) {
-                return YtDlpUpdateStatus.ALREADY_UP_TO_DATE
+            if (throwable != null) {
+                return formatYtDlpError(throwable, ytdlpVersion)
             }
-
-            val assets = root["assets"]?.jsonArray ?: throw IOException("No assets in yt-dlp release metadata")
-            val downloadUrl = assets.firstNotNullOfOrNull { element ->
-                val obj = element.jsonObject
-                if (obj["name"]?.jsonPrimitive?.contentOrNull == YoutubeDL.ytdlpBin) {
-                    obj["browser_download_url"]?.jsonPrimitive?.contentOrNull
-                } else {
-                    null
-                }
-            } ?: throw IOException("yt-dlp asset not found in release $tagName")
-
-            targetBinary.parentFile?.mkdirs()
-            val tmpFile = File(targetBinary.parentFile, "${targetBinary.name}.download.tmp")
-            try {
-                val dlReq = Request.Builder().url(downloadUrl).build()
-                httpClient.newCall(dlReq).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IOException("Failed to download yt-dlp $tagName (HTTP ${resp.code})")
-                    }
-                    val body = resp.body ?: throw IOException("Empty yt-dlp binary response")
-                    tmpFile.outputStream().use { out ->
-                        body.byteStream().copyTo(out)
-                    }
-                }
-                if (!tmpFile.exists() || tmpFile.length() < minBinaryBytes) {
-                    throw IOException("Downloaded yt-dlp binary is unexpectedly small (${tmpFile.length()} bytes)")
-                }
-                if (targetBinary.exists() && !targetBinary.delete()) {
-                    tmpFile.copyTo(targetBinary, overwrite = true)
-                    tmpFile.delete()
-                } else if (!tmpFile.renameTo(targetBinary)) {
-                    tmpFile.copyTo(targetBinary, overwrite = true)
-                    tmpFile.delete()
-                }
-                onVersionUpdated(tagName, releaseName)
-                return YtDlpUpdateStatus.UPDATED
-            } finally {
-                if (tmpFile.exists()) {
-                    tmpFile.delete()
-                }
-            }
-        }
-
-        internal fun parseInspectResponse(
-            jsonText: String,
-            requestedUrl: String,
-            includePlaylist: Boolean
-        ): List<ResolvedMedia> {
-            val firstJsonLine = jsonText.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.startsWith("{") }
-                ?: throw IOException("Unexpected yt-dlp output: ${jsonText.take(200)}")
-
-            val root = json.parseToJsonElement(firstJsonLine).jsonObject
-            val type = root["_type"]?.jsonPrimitive?.contentOrNull ?: root["type"]?.jsonPrimitive?.contentOrNull
-            val entries = root["entries"] as? JsonArray
-
-            if (includePlaylist && type == "playlist" && entries != null && entries.isNotEmpty()) {
-                return entries.mapNotNull { el ->
-                    val entryObj = el as? JsonObject ?: return@mapNotNull null
-                    val parsed = parseEntryObject(entryObj)
-                    buildResolvedMedia(parsed, parsed.webpageUrl ?: requestedUrl)
-                }
-            }
-
-            val singleObj = if (type == "playlist" && entries != null && entries.isNotEmpty()) {
-                (entries.firstOrNull() as? JsonObject) ?: root
-            } else {
-                root
-            }
-            val parsed = parseEntryObject(singleObj)
-            return listOf(buildResolvedMedia(parsed, requestedUrl))
-        }
-
-        internal fun parseSingleEntryFromJson(jsonText: String): ParsedYtEntry? {
-            val firstJsonLine = jsonText.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.startsWith("{") } ?: return null
-            val root = runCatching { json.parseToJsonElement(firstJsonLine).jsonObject }.getOrNull() ?: return null
-            val entries = root["entries"] as? JsonArray
-            val obj = if (entries != null && entries.isNotEmpty()) {
-                (entries.firstOrNull() as? JsonObject) ?: root
-            } else {
-                root
-            }
-            return parseEntryObject(obj)
-        }
-
-        private fun parseEntryObject(obj: JsonObject): ParsedYtEntry {
-            val formatsArr = obj["formats"] as? JsonArray
-            val formats = formatsArr.orEmpty().mapNotNull { el ->
-                val f = el as? JsonObject ?: return@mapNotNull null
-                val headersObj = f["http_headers"] as? JsonObject
-                val headers = headersObj?.entries?.mapNotNull { (k, v) ->
-                    v.jsonPrimitive.contentOrNull?.let { k to it }
-                }?.toMap().orEmpty()
-                val size = f["filesize"]?.jsonPrimitive?.longOrNull
-                    ?: f["filesize_approx"]?.jsonPrimitive?.longOrNull
-                    ?: 0L
-                ParsedYtFormat(
-                    formatId = f["format_id"]?.jsonPrimitive?.contentOrNull,
-                    url = f["url"]?.jsonPrimitive?.contentOrNull,
-                    ext = f["ext"]?.jsonPrimitive?.contentOrNull,
-                    vcodec = f["vcodec"]?.jsonPrimitive?.contentOrNull,
-                    acodec = f["acodec"]?.jsonPrimitive?.contentOrNull,
-                    protocol = f["protocol"]?.jsonPrimitive?.contentOrNull,
-                    width = f["width"]?.jsonPrimitive?.intOrNull ?: 0,
-                    height = f["height"]?.jsonPrimitive?.intOrNull ?: 0,
-                    tbrKbps = f["tbr"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                    abrKbps = f["abr"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
-                    fileSizeBytes = size,
-                    httpHeaders = headers
-                )
-            }
-            val topSize = obj["filesize"]?.jsonPrimitive?.longOrNull
-                ?: obj["filesize_approx"]?.jsonPrimitive?.longOrNull
-                ?: 0L
-            return ParsedYtEntry(
-                title = obj["title"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["fulltitle"]?.jsonPrimitive?.contentOrNull,
-                ext = obj["ext"]?.jsonPrimitive?.contentOrNull,
-                url = obj["url"]?.jsonPrimitive?.contentOrNull,
-                webpageUrl = obj["webpage_url"]?.jsonPrimitive?.contentOrNull,
-                fileSizeBytes = topSize,
-                formats = formats
-            )
-        }
-
-        private fun buildResolvedMedia(entry: ParsedYtEntry, resolvedOriginalUrl: String): ResolvedMedia {
-            val title = LinkResolver.sanitizeFileName(entry.title ?: "video_${System.currentTimeMillis()}")
-            val formats = entry.formats
-            val bestM4aAudio = pickBestAudio(formats, preferM4a = true)
-            val bestAnyAudio = pickBestAudio(formats, preferM4a = false)
-
-            val videoQualities = formats
-                .filter { !it.url.isNullOrBlank() && it.hasVideo && it.height > 0 }
-                .groupBy { it.height }
-                .entries
-                .sortedByDescending { it.key }
-                .mapNotNull { (height, candidates) ->
-                    val chosen = pickBestVideoCandidateForHeight(candidates) ?: return@mapNotNull null
-                    val needsAudioMux = !chosen.hasAudio
-                    val pairedAudio = if (needsAudioMux) {
-                        if (chosen.ext.equals("mp4", ignoreCase = true)) bestM4aAudio ?: bestAnyAudio else bestAnyAudio
-                    } else {
-                        null
-                    }
-                    val outExt = if (chosen.ext.equals("webm", ignoreCase = true) && !needsAudioMux) {
-                        "webm"
-                    } else if (chosen.ext.equals("webm", ignoreCase = true) && pairedAudio?.ext.equals("webm", ignoreCase = true)) {
-                        "webm"
-                    } else {
-                        "mp4"
-                    }
-                    val qualitySize = if (chosen.fileSizeBytes > 0L) {
-                        chosen.fileSizeBytes + (pairedAudio?.fileSizeBytes ?: 0L)
-                    } else {
-                        -1L
-                    }
-                    StreamQualityOption(
-                        id = chosen.formatId ?: "${height}p",
-                        label = "${height}p (${chosen.ext ?: outExt})",
-                        url = chosen.url!!,
-                        audioUrl = pairedAudio?.url,
-                        bandwidthBps = (chosen.tbrKbps * 1000.0).toLong(),
-                        width = chosen.width,
-                        height = height,
-                        extension = outExt,
-                        estimatedSizeBytes = qualitySize
-                    )
-                }
-
-            val allQualities = buildList {
-                addAll(videoQualities)
-                bestAnyAudio?.url?.let { audioUrl ->
-                    add(
-                        StreamQualityOption(
-                            id = bestAnyAudio.formatId ?: "bestaudio",
-                            label = "Audio Only (${bestAnyAudio.ext ?: "m4a"})",
-                            url = audioUrl,
-                            bandwidthBps = (bestAnyAudio.abrKbps * 1000.0).toLong(),
-                            extension = bestAnyAudio.ext ?: "m4a",
-                            estimatedSizeBytes = bestAnyAudio.fileSizeBytes.takeIf { it > 0L } ?: -1L
-                        )
-                    )
-                }
-            }
-
-            val firstStream = allQualities.firstOrNull()
-            val fileExt = firstStream?.extension ?: entry.ext ?: "mp4"
-            val fileName = "$title.$fileExt"
-
-            val firstFormatSize = formats.firstOrNull { it.formatId == firstStream?.id }?.fileSizeBytes ?: 0L
-            val pairedAudioSize = if (firstStream?.audioUrl != null) {
-                formats.firstOrNull { it.url == firstStream.audioUrl }?.fileSizeBytes ?: 0L
-            } else {
-                0L
-            }
-            val estimatedBytes = when {
-                firstFormatSize > 0L -> firstFormatSize + pairedAudioSize
-                entry.fileSizeBytes > 0L -> entry.fileSizeBytes
-                else -> -1L
-            }
-
-            return ResolvedMedia(
-                originalUrl = resolvedOriginalUrl,
-                directUrl = firstStream?.url ?: entry.url ?: resolvedOriginalUrl,
-                fileName = fileName,
-                totalBytes = estimatedBytes,
-                supportsRange = true,
-                mimeType = LinkResolver.guessMimeFromFileName(fileName) ?: "video/mp4",
-                headers = emptyMap(),
-                sourceType = SourceType.YTDLP,
-                availableQualities = allQualities
-            )
-        }
-
-        private fun pickBestAudio(formats: List<ParsedYtFormat>, preferM4a: Boolean): ParsedYtFormat? {
-            return formats
-                .filter { !it.url.isNullOrBlank() && !it.hasVideo && it.hasAudio }
-                .maxWithOrNull(
-                    compareBy<ParsedYtFormat>(
-                        { it.isDirectHttpStream },
-                        { if (preferM4a) it.ext.equals("m4a", ignoreCase = true) else false },
-                        { it.abrKbps },
-                        { it.tbrKbps }
-                    )
-                )
-        }
-
-        private fun pickBestVideoCandidateForHeight(candidates: List<ParsedYtFormat>): ParsedYtFormat? {
-            return candidates.maxWithOrNull(
-                compareBy<ParsedYtFormat>(
-                    { it.isDirectHttpStream },
-                    { it.hasAudio },
-                    { it.ext.equals("mp4", ignoreCase = true) },
-                    { it.tbrKbps }
-                )
-            )
-        }
-
-        private fun pickBestDirectCombinedOrVideo(formats: List<ParsedYtFormat>): ParsedYtFormat? {
-            return formats
-                .filter { !it.url.isNullOrBlank() && it.hasVideo }
-                .maxWithOrNull(
-                    compareBy<ParsedYtFormat>(
-                        { it.isDirectHttpStream },
-                        { it.hasAudio },
-                        { it.height },
-                        { it.ext.equals("mp4", ignoreCase = true) },
-                        { it.tbrKbps }
-                    )
-                )
+            return "yt-dlp ($versionTag): ${fallback ?: "Extraction failed"}"
         }
 
         /**

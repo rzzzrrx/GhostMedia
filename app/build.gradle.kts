@@ -89,8 +89,10 @@ dependencies {
 
     // Built-in FFmpeg + FFprobe (SDK 35 & 16KB page-size compatible)
     implementation(libs.ffmpeg.kit.full)
-    // yt-dlp extraction for YouTube & Bilibili
+    // yt-dlp extraction & muxing for YouTube & Bilibili (:ffmpeg pinned to 0.17.4 to avoid issue #369)
     implementation(libs.youtubedl.android.library)
+    implementation(libs.youtubedl.android.common)
+    implementation(libs.youtubedl.android.ffmpeg)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

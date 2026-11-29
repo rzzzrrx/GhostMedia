@@ -14,6 +14,7 @@ kotlinxCoroutines = "1.9.0"
 datastorePreferences = "1.1.2"
 ffmpegKit = "8.1.9"
 youtubedlAndroid = "0.18.1"
+youtubedlAndroidFfmpeg = "0.17.4"
 junit = "4.13.2"
 mockwebserver = "4.12.0"
 mockk = "1.14.2"
@@ -41,6 +42,8 @@ kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "kotlinxCoroutines" }
 ffmpeg-kit-full = { group = "dev.ffmpegkit-maintained", name = "ffmpeg-kit-full", version.ref = "ffmpegKit" }
 youtubedl-android-library = { group = "io.github.junkfood02.youtubedl-android", name = "library", version.ref = "youtubedlAndroid" }
+youtubedl-android-common = { group = "io.github.junkfood02.youtubedl-android", name = "common", version.ref = "youtubedlAndroid" }
+youtubedl-android-ffmpeg = { group = "io.github.junkfood02.youtubedl-android", name = "ffmpeg", version.ref = "youtubedlAndroidFfmpeg" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 okhttp-mockwebserver = { group = "com.squareup.okhttp3", name = "mockwebserver", version.ref = "mockwebserver" }
 mockk = { group = "io.mockk", name = "mockk", version.ref = "mockk" }

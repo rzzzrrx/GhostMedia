@@ -19,6 +19,7 @@ import com.ghostmedia.downloader.engine.DownloadErrorFormatter
 import com.ghostmedia.downloader.engine.EnqueueOptions
 import com.ghostmedia.downloader.engine.StandaloneConversionState
 import com.ghostmedia.downloader.engine.network.ProxyUriParser
+import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.ResolvedMedia
 import com.ghostmedia.downloader.util.BatchUrlItem
@@ -100,6 +101,13 @@ data class ProxyUiFeedback(
     val statusMessage: String? = null
 )
 
+data class YtDlpUiState(
+    val activeVersion: String? = null,
+    val isUpdating: Boolean = false,
+    val statusMessage: String? = null,
+    val isError: Boolean = false
+)
+
 data class ConverterScreenState(
     val selectedFilePath: String? = null,
     val selectedFileName: String? = null,
@@ -138,7 +146,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _proxyFeedback = MutableStateFlow(ProxyUiFeedback())
     val proxyFeedback: StateFlow<ProxyUiFeedback> = _proxyFeedback.asStateFlow()
 
+    private val _ytDlpState = MutableStateFlow(YtDlpUiState())
+    val ytDlpState: StateFlow<YtDlpUiState> = _ytDlpState.asStateFlow()
+
     private var lastHandledClipboardText: String? = null
+
+    init {
+        viewModelScope.launch {
+            val activeVer = orchestrator.awaitYtDlpVersion()
+            _ytDlpState.update { it.copy(activeVersion = activeVer) }
+        }
+    }
 
     fun checkClipboardText(rawText: String?) {
         if (!settings.value.clipboardDetectionEnabled) return
@@ -174,10 +192,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val currentSettings = settings.value
         val batchText = initialBatchUrls.joinToString("\n")
-        val initialCategory = LinkResolver.classifyCategory(
-            initialUrl.substringAfterLast('/').substringBefore('?'),
-            null
-        )
+        val isYtDlp = LinkResolver.isYtDlpUrl(initialUrl)
+        val initialCategory = if (isYtDlp) {
+            DownloadCategory.VIDEOS
+        } else {
+            LinkResolver.classifyCategory(
+                initialUrl.substringAfterLast('/').substringBefore('?'),
+                null
+            )
+        }
         _addDialog.value = AddDialogState(
             isVisible = true,
             isBatchMode = batchMode,
@@ -190,10 +213,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             audioFormat = currentSettings.defaultAudioFormat,
             bitrateKbps = currentSettings.defaultAudioBitrateKbps,
             deleteVideoAfterConvert = currentSettings.deleteVideoAfterConvert,
+            selectedQuality = if (isYtDlp) YtDlpEngine.defaultQualityPresets().firstOrNull() else null,
             customFolderUri = currentSettings.lastFolderFor(initialCategory),
             hasUserSelectedFolder = false
         )
-        if (!batchMode && autoProbe && initialUrl.isNotBlank()) {
+        if (!batchMode && autoProbe && initialUrl.isNotBlank() && !isYtDlp) {
             probeCurrentUrl()
         }
     }
@@ -261,7 +285,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         parsedBatchItems = BatchUrlParser.parseBatchItems(combined)
                     )
                 } else {
-                    st.copy(url = single, probeError = null)
+                    val isYtDlp = LinkResolver.isYtDlpUrl(single)
+                    st.copy(
+                        url = single,
+                        probeError = null,
+                        resolvedItems = if (isYtDlp) emptyList() else st.resolvedItems,
+                        selectedQuality = if (isYtDlp && st.selectedQuality == null) {
+                            YtDlpEngine.defaultQualityPresets().firstOrNull()
+                        } else {
+                            st.selectedQuality
+                        }
+                    )
                 }
             }
         } else {
@@ -279,7 +313,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateDialogUrl(url: String) {
-        _addDialog.value = _addDialog.value.copy(url = url, probeError = null)
+        val isYtDlp = LinkResolver.isYtDlpUrl(url)
+        _addDialog.update { current ->
+            current.copy(
+                url = url,
+                probeError = null,
+                resolvedItems = if (isYtDlp) emptyList() else current.resolvedItems,
+                selectedQuality = when {
+                    isYtDlp && current.selectedQuality == null -> YtDlpEngine.defaultQualityPresets().firstOrNull()
+                    !isYtDlp && LinkResolver.isYtDlpUrl(current.url) -> null
+                    else -> current.selectedQuality
+                }
+            )
+        }
     }
 
     fun updateDialogProxyMode(mode: TaskProxyMode) {
@@ -369,6 +415,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun inferDialogCategory(state: AddDialogState): DownloadCategory {
+        if (LinkResolver.isYtDlpUrl(state.url) && state.editableFileName.isBlank()) {
+            return if (YtDlpEngine.isAudioOnlySelection(state.selectedQuality?.id)) {
+                DownloadCategory.MUSICS
+            } else {
+                DownloadCategory.VIDEOS
+            }
+        }
         val firstResolved = state.resolvedItems.firstOrNull()
         val name = when {
             state.editableFileName.isNotBlank() -> state.editableFileName
@@ -424,7 +477,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun probeCurrentUrl() {
         val state = _addDialog.value
-        if (state.url.isBlank()) return
+        if (state.url.isBlank() || LinkResolver.isYtDlpUrl(state.url)) return
         viewModelScope.launch {
             _addDialog.value = state.copy(isProbing = true, probeError = null, resolvedItems = emptyList(), selectedQuality = null)
             val result = orchestrator.inspectLink(
@@ -636,6 +689,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isDetecting = false,
                 statusMessage = result.source
             )
+        }
+    }
+
+    fun updateYtDlpNightly() {
+        if (_ytDlpState.value.isUpdating) return
+        viewModelScope.launch {
+            _ytDlpState.update {
+                it.copy(
+                    isUpdating = true,
+                    statusMessage = "Checking yt-dlp Nightly release...",
+                    isError = false
+                )
+            }
+            val result = orchestrator.updateYtDlpNightly()
+            result.onSuccess { res ->
+                _ytDlpState.value = YtDlpUiState(
+                    activeVersion = res.activeVersion,
+                    isUpdating = false,
+                    statusMessage = res.statusLabel,
+                    isError = false
+                )
+            }.onFailure { err ->
+                val ver = orchestrator.awaitYtDlpVersion()
+                _ytDlpState.value = YtDlpUiState(
+                    activeVersion = ver,
+                    isUpdating = false,
+                    statusMessage = err.message ?: "yt-dlp Nightly update failed",
+                    isError = true
+                )
+            }
         }
     }
 }

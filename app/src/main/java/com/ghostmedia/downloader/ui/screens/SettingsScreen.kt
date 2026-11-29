@@ -45,12 +45,14 @@ import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.settings.AppSettings
 import com.ghostmedia.downloader.engine.network.ProxyUriParser
 import com.ghostmedia.downloader.ui.ProxyUiFeedback
+import com.ghostmedia.downloader.ui.YtDlpUiState
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
     proxyFeedback: ProxyUiFeedback = ProxyUiFeedback(),
+    ytDlpState: YtDlpUiState = YtDlpUiState(),
     onThreadsChange: (Int) -> Unit,
     onMaxConcurrentChange: (Int) -> Unit,
     onSpeedLimitChange: (Int) -> Unit,
@@ -60,7 +62,8 @@ fun SettingsScreen(
     onDeleteAfterConvertChange: (Boolean) -> Unit,
     onGlobalProxyChange: (ProxyConfig) -> Unit = {},
     onAutoDetectProxy: () -> Unit = {},
-    onClipboardDetectionChange: (Boolean) -> Unit = {}
+    onClipboardDetectionChange: (Boolean) -> Unit = {},
+    onUpdateYtDlpNightly: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -257,6 +260,55 @@ fun SettingsScreen(
 
         Card(
             shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "yt-dlp Engine (YouTube & Bilibili)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "Active yt-dlp version: ${ytDlpState.activeVersion ?: "Initializing..."}",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    text = "Single-pass pure yt-dlp extraction + bundled FFmpeg muxing",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedButton(
+                    onClick = onUpdateYtDlpNightly,
+                    enabled = !ytDlpState.isUpdating
+                ) {
+                    if (ytDlpState.isUpdating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(if (ytDlpState.isUpdating) "Updating Nightly..." else "Update yt-dlp (Nightly)")
+                }
+                if (!ytDlpState.statusMessage.isNullOrBlank()) {
+                    Text(
+                        text = ytDlpState.statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ytDlpState.isError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                    )
+                }
+            }
+        }
+
+        Card(
+            shape = RoundedCornerShape(14.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(
@@ -269,6 +321,7 @@ fun SettingsScreen(
                 )
                 Text(
                     text = "• Zero-merge RandomAccessFile chunking + dynamic work-stealing\n" +
+                        "• Single-pass pure yt-dlp (0.18.1 + Nightly channel + FFmpeg 0.17.4)\n" +
                         "• Streaming AES-128-CTR per-chunk decryption for Mega.nz\n" +
                         "• GoFile guest token & folder API extraction\n" +
                         "• Offline FFmpeg + FFprobe (ffmpeg-kit-full 8.1.9) with MediaStore export",
