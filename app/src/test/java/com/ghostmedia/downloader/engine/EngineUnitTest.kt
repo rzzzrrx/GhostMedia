@@ -44,6 +44,7 @@ import com.ghostmedia.downloader.engine.resolver.MegaCrypto
 import com.ghostmedia.downloader.engine.resolver.toHex
 import com.ghostmedia.downloader.util.BatchUrlParser
 import com.ghostmedia.downloader.util.ClipboardLinkDetector
+import com.ghostmedia.downloader.util.MediaStoreHelper
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -2518,6 +2519,284 @@ class EngineUnitTest {
         } finally {
             server.shutdown()
             tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `yt-dlp adds aria2c downloader and args for direct and HTTP-proxy downloads when enabled`() = runTest {
+        val directOpts = YtDlpEngine.buildDownloadOptionPairs(
+            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
+            threadCount = 0,
+            selectedQualityId = "best",
+            downloadSubtitles = false,
+            downloadPlaylist = false,
+            speedLimitKbPerSec = 0,
+            proxyUrl = null,
+            aria2cAvailable = true
+        )
+        assertTrue(directOpts.any { it.first == "--downloader" && it.second == "http,https:libaria2c.so" })
+        assertTrue(
+            directOpts.any {
+                it.first == "--downloader-args" &&
+                    it.second == "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1"
+            }
+        )
+
+        val httpProxyLimitedOpts = YtDlpEngine.buildDownloadOptionPairs(
+            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
+            threadCount = 0,
+            selectedQualityId = "1080p",
+            downloadSubtitles = false,
+            downloadPlaylist = false,
+            speedLimitKbPerSec = 1500,
+            proxyUrl = "http://127.0.0.1:8080",
+            aria2cAvailable = true
+        )
+        assertTrue(httpProxyLimitedOpts.any { it.first == "--downloader" && it.second == "http,https:libaria2c.so" })
+        assertTrue(
+            httpProxyLimitedOpts.any {
+                it.first == "--downloader-args" &&
+                    it.second == "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1 --max-overall-download-limit=1500K"
+            }
+        )
+
+        val tmpDir = Files.createTempDirectory("ghost_yt_aria2c_cmd").toFile()
+        try {
+            val capturedCmd = mutableListOf<String>()
+            val context = mockk<android.content.Context>(relaxed = true)
+            val engine = YtDlpEngine(
+                context = context,
+                aria2cAvailabilityProvider = { true },
+                requestExecutor = { req, _, callback ->
+                    capturedCmd.addAll(req.buildCommand())
+                    val outFile = File(tmpDir, "Sample.mp4").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+                    callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
+                    YtDlpExecResult(out = "", err = "", exitCode = 0)
+                },
+                versionProvider = { "2026.11.25" }
+            )
+
+            engine.download(
+                taskId = "aria2c_http_proxy",
+                originalUrl = "https://www.youtube.com/watch?v=u_QS0sjg6YU",
+                stagingDir = tmpDir,
+                speedLimitKbPerSec = 2048,
+                proxyUrl = "https://127.0.0.1:8443"
+            ) {}
+
+            val dlIdx = capturedCmd.indexOf("--downloader")
+            assertTrue("Expected --downloader in $capturedCmd", dlIdx >= 0 && dlIdx + 1 < capturedCmd.size)
+            assertEquals("http,https:libaria2c.so", capturedCmd[dlIdx + 1])
+
+            val argsIdx = capturedCmd.indexOf("--downloader-args")
+            assertTrue("Expected --downloader-args in $capturedCmd", argsIdx >= 0 && argsIdx + 1 < capturedCmd.size)
+            assertEquals(
+                "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1 --max-overall-download-limit=2048K",
+                capturedCmd[argsIdx + 1]
+            )
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `yt-dlp skips aria2c automatically for SOCKS proxy or when aria2c is unavailable`() {
+        val socks5Opts = YtDlpEngine.buildDownloadOptionPairs(
+            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
+            threadCount = 4,
+            selectedQualityId = "best",
+            downloadSubtitles = false,
+            downloadPlaylist = false,
+            speedLimitKbPerSec = 1024,
+            proxyUrl = "socks5://127.0.0.1:1080",
+            aria2cAvailable = true
+        )
+        assertFalse(socks5Opts.any { it.first == "--downloader" })
+        assertFalse(socks5Opts.any { it.first == "--downloader-args" })
+        assertTrue(socks5Opts.any { it.first == "--proxy" && it.second == "socks5://127.0.0.1:1080" })
+
+        val socksUpperOpts = YtDlpEngine.buildDownloadOptionPairs(
+            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
+            threadCount = 4,
+            selectedQualityId = "best",
+            downloadSubtitles = false,
+            downloadPlaylist = false,
+            speedLimitKbPerSec = 0,
+            proxyUrl = "SOCKS5h://127.0.0.1:1080",
+            aria2cAvailable = true
+        )
+        assertFalse(socksUpperOpts.any { it.first == "--downloader" })
+        assertFalse(socksUpperOpts.any { it.first == "--downloader-args" })
+
+        val unavailableOpts = YtDlpEngine.buildDownloadOptionPairs(
+            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
+            threadCount = 4,
+            selectedQualityId = "best",
+            downloadSubtitles = false,
+            downloadPlaylist = false,
+            speedLimitKbPerSec = 0,
+            proxyUrl = null,
+            aria2cAvailable = false
+        )
+        assertFalse(unavailableOpts.any { it.first == "--downloader" })
+        assertFalse(unavailableOpts.any { it.first == "--downloader-args" })
+    }
+
+    @Test
+    fun `aria2c progress lines parse downloaded total percent and speed accurately`() = runTest {
+        val sampleLine = "[#703e28 23MiB/128MiB(18%) CN:8 DL:5.2MiB ETA:19s]"
+        val parsed = YtDlpEngine.parseYtDlpProgressLine(sampleLine)
+        assertNotNull(parsed)
+        assertEquals((23.0 * 1024.0 * 1024.0).toLong(), parsed!!.downloadedBytes)
+        assertEquals((128.0 * 1024.0 * 1024.0).toLong(), parsed.totalBytes)
+        assertEquals(18f, parsed.percent, 0.01f)
+        assertEquals((5.2 * 1024.0 * 1024.0).toLong(), parsed.speedBytesPerSec)
+
+        val gibLine = "[#abc123 1.5GiB/2.0GiB(75%) CN:8 DL:12.4MiB]"
+        val parsedGib = YtDlpEngine.parseYtDlpProgressLine(gibLine)
+        assertNotNull(parsedGib)
+        assertEquals((1.5 * 1024.0 * 1024.0 * 1024.0).toLong(), parsedGib!!.downloadedBytes)
+        assertEquals((2.0 * 1024.0 * 1024.0 * 1024.0).toLong(), parsedGib.totalBytes)
+        assertEquals(75f, parsedGib.percent, 0.01f)
+        assertEquals((12.4 * 1024.0 * 1024.0).toLong(), parsedGib.speedBytesPerSec)
+
+        val zeroSpeedLine = "[#1a2b3c 512KiB/1024KiB(50%) CN:1 DL:0B]"
+        val parsedZeroSpeed = YtDlpEngine.parseYtDlpProgressLine(zeroSpeedLine)
+        assertNotNull(parsedZeroSpeed)
+        assertEquals(512L * 1024L, parsedZeroSpeed!!.downloadedBytes)
+        assertEquals(1024L * 1024L, parsedZeroSpeed.totalBytes)
+        assertEquals(50f, parsedZeroSpeed.percent, 0.01f)
+        assertEquals(0L, parsedZeroSpeed.speedBytesPerSec)
+
+        // Verify live download emission + onDownloadStarted callback when aria2c emits status lines with progress=0f
+        val tmpDir = Files.createTempDirectory("ghost_yt_aria2c_progress").toFile()
+        try {
+            val context = mockk<android.content.Context>(relaxed = true)
+            var downloadStarted = false
+            val snapshots = mutableListOf<DownloadProgressSnapshot>()
+            val engine = YtDlpEngine(
+                context = context,
+                aria2cAvailabilityProvider = { true },
+                requestExecutor = { _, _, callback ->
+                    val outFile = File(tmpDir, "Sample.mp4").apply { writeBytes(ByteArray(1024)) }
+                    callback(0f, -1L, sampleLine)
+                    callback(100f, 0L, "[Merger] Merging formats into \"${outFile.absolutePath}\"")
+                    YtDlpExecResult(out = "", err = "", exitCode = 0)
+                },
+                versionProvider = { "2026.11.25" }
+            )
+
+            engine.download(
+                taskId = "aria2c_prog_task",
+                originalUrl = "https://www.youtube.com/watch?v=u_QS0sjg6YU",
+                stagingDir = tmpDir,
+                onDownloadStarted = { downloadStarted = true }
+            ) { snap ->
+                synchronized(snapshots) { snapshots.add(snap) }
+            }
+
+            assertTrue(downloadStarted)
+            assertTrue(
+                snapshots.any {
+                    it.downloadedBytes == (23.0 * 1024.0 * 1024.0).toLong() &&
+                        it.totalBytes == (128.0 * 1024.0 * 1024.0).toLong() &&
+                        it.speedBytesPerSec == (5.2 * 1024.0 * 1024.0).toLong()
+                }
+            )
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `folder target and audio URI selection handle converted and deleted tasks reliably`() {
+        val tmpRoot = Files.createTempDirectory("ghost_folder_helper").toFile()
+        try {
+            val downloadVideosDir = File(tmpRoot, "Download/GhostMedia/Videos").apply { mkdirs() }
+            val musicDir = File(tmpRoot, "Music/GhostMedia").apply { mkdirs() }
+
+            val existingVideo = File(downloadVideosDir, "clip.mp4").apply { writeText("video") }
+            val convertedAudio = File(musicDir, "clip.mp3").apply { writeText("audio") }
+
+            // 1. Existing file with custom SAF tree URI preserves customTreeUri
+            val customSafTask = DownloadTaskEntity(
+                id = "t1",
+                originalUrl = "https://example.com/clip.mp4",
+                fileName = "clip.mp4",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = existingVideo.absolutePath,
+                protocolMetadataJson = """{"customFolderUri":"content://com.android.externalstorage.documents/tree/primary%3ADownload%2FCustom"}"""
+            )
+            val customTarget = MediaStoreHelper.resolveTaskFolderTarget(customSafTask, storageRoot = tmpRoot)
+            assertEquals("content://com.android.externalstorage.documents/tree/primary%3ADownload%2FCustom", customTarget.customTreeUri)
+            assertEquals("Download/GhostMedia/Videos", customTarget.relativePath)
+
+            // 2. Video converted to audio and original video removed -> opens Music/GhostMedia
+            val deletedVideoFile = File(downloadVideosDir, "removed_video.mp4")
+            val convertedOnlyTask = DownloadTaskEntity(
+                id = "t2",
+                originalUrl = "https://example.com/removed_video.mp4",
+                fileName = "removed_video.mp4",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = deletedVideoFile.absolutePath,
+                convertedAudioPath = convertedAudio.absolutePath,
+                exportedUrisJson = """["content://media/external/downloads/10","content://media/external/audio/media/42"]"""
+            )
+            val convertedTarget = MediaStoreHelper.resolveTaskFolderTarget(convertedOnlyTask, storageRoot = tmpRoot)
+            assertNull(convertedTarget.customTreeUri)
+            assertEquals("Music/GhostMedia", convertedTarget.relativePath)
+            assertEquals(musicDir.absolutePath, convertedTarget.fallbackDir?.absolutePath)
+
+            val audioCandidates = MediaStoreHelper.selectAudioUriCandidates(
+                MediaStoreHelper.parseExportedUris(convertedOnlyTask.exportedUrisJson),
+                convertedAudio
+            )
+            assertEquals(listOf("content://media/external/audio/media/42"), audioCandidates)
+
+            // 3. Video deleted from disk (no conversion) -> still resolves Download/GhostMedia/Videos
+            val deletedVideoTask = DownloadTaskEntity(
+                id = "t3",
+                originalUrl = "https://example.com/deleted.mp4",
+                fileName = "deleted.mp4",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = deletedVideoFile.absolutePath
+            )
+            val deletedTarget = MediaStoreHelper.resolveTaskFolderTarget(deletedVideoTask, storageRoot = tmpRoot)
+            assertEquals("Download/GhostMedia/Videos", deletedTarget.relativePath)
+            assertEquals("primary:Download/GhostMedia", MediaStoreHelper.buildPrimaryExternalDocumentId("Download/GhostMedia"))
+
+            // 4. Scoped Android/data and Android/obb paths fall back to public GhostMedia export folders
+            val appPrivateVideoDir = File(tmpRoot, "Android/data/com.ghostmedia.downloader/files/Download/GhostMedia/Videos").apply { mkdirs() }
+            val appPrivateAudioDir = File(tmpRoot, "android/data/com.ghostmedia.downloader/files/Music/GhostMediaAudio").apply { mkdirs() }
+            val appPrivateObbDir = File(tmpRoot, "Android/obb/com.ghostmedia.downloader").apply { mkdirs() }
+            assertNull(MediaStoreHelper.extractRelativePathFromFile(appPrivateVideoDir, storageRoot = tmpRoot))
+            assertNull(MediaStoreHelper.extractRelativePathFromFile(appPrivateAudioDir, storageRoot = tmpRoot))
+            assertNull(MediaStoreHelper.extractRelativePathFromFile(appPrivateObbDir, storageRoot = tmpRoot))
+
+            val appPrivateVideo = File(appPrivateVideoDir, "private.mp4").apply { writeText("video") }
+            val appPrivateVideoTask = DownloadTaskEntity(
+                id = "t4",
+                originalUrl = "https://example.com/private.mp4",
+                fileName = "private.mp4",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = appPrivateVideo.absolutePath
+            )
+            val appPrivateVideoTarget = MediaStoreHelper.resolveTaskFolderTarget(appPrivateVideoTask, storageRoot = tmpRoot)
+            assertEquals(MediaStoreHelper.DEFAULT_DOWNLOAD_RELATIVE_PATH, appPrivateVideoTarget.relativePath)
+
+            val appPrivateAudio = File(appPrivateAudioDir, "private.mp3").apply { writeText("audio") }
+            val appPrivateConvertedTask = DownloadTaskEntity(
+                id = "t5",
+                originalUrl = "https://example.com/private.mp4",
+                fileName = "private.mp4",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = File(appPrivateVideoDir, "missing.mp4").absolutePath,
+                convertedAudioPath = appPrivateAudio.absolutePath
+            )
+            val appPrivateAudioTarget = MediaStoreHelper.resolveTaskFolderTarget(appPrivateConvertedTask, storageRoot = tmpRoot)
+            assertEquals(MediaStoreHelper.DEFAULT_AUDIO_RELATIVE_PATH, appPrivateAudioTarget.relativePath)
+        } finally {
+            tmpRoot.deleteRecursively()
         }
     }
 }

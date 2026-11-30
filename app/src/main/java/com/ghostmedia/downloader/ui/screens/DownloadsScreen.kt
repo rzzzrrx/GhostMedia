@@ -82,6 +82,7 @@ fun DownloadsScreen(
     onClearFinished: () -> Unit,
     onConvertNow: (String, AudioFormat, Int, Boolean) -> Unit
 ) {
+    val context = LocalContext.current
     var showSearch by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var editingLinkTask by remember { mutableStateOf<DownloadTaskEntity?>(null) }
@@ -135,21 +136,40 @@ fun DownloadsScreen(
                 )
             }
 
-            IconButton(
-                onClick = {
-                    showSearch = !showSearch
-                    if (!showSearch) searchQuery = ""
-                },
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceContainer)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = "Search downloads",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                IconButton(
+                    onClick = { MediaStoreHelper.openDefaultGhostMediaFolder(context) },
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FolderOpen,
+                        contentDescription = "Open GhostMedia folder",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        showSearch = !showSearch
+                        if (!showSearch) searchQuery = ""
+                    },
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = "Search downloads",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
@@ -436,13 +456,19 @@ private fun DownloadItemCard(
         }
     }
 
+    val hasOpenableMedia = isCompleted && (
+        task.outputFilePath.isNotBlank() ||
+            !task.convertedAudioPath.isNullOrBlank() ||
+            task.exportedUrisJson != "[]"
+        )
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = isCompleted && task.outputFilePath.isNotBlank()) {
-                MediaStoreHelper.openFileWithExternalApp(context, File(task.outputFilePath), task.mimeType)
+            .clickable(enabled = hasOpenableMedia) {
+                MediaStoreHelper.openTaskMedia(context, task)
             }
     ) {
         Column(
@@ -588,7 +614,7 @@ private fun DownloadItemCard(
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isDownloading) {
@@ -621,9 +647,11 @@ private fun DownloadItemCard(
                                 modifier = Modifier.size(18.dp)
                             )
                         }
-                    } else if (isCompleted && task.outputFilePath.isNotBlank()) {
+                    }
+
+                    if (isCompleted || !task.convertedAudioPath.isNullOrBlank() || task.outputFilePath.isNotBlank()) {
                         IconButton(
-                            onClick = { MediaStoreHelper.openFileWithExternalApp(context, File(task.outputFilePath), task.mimeType) },
+                            onClick = { MediaStoreHelper.openFolderForTask(context, task) },
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(CircleShape)
@@ -631,7 +659,7 @@ private fun DownloadItemCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.FolderOpen,
-                                contentDescription = "Open file",
+                                contentDescription = "Open folder",
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.size(18.dp)
                             )

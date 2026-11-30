@@ -13,11 +13,27 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.DownloadCategory
+import com.ghostmedia.downloader.data.model.ProtocolDownloadConfig
+import com.ghostmedia.downloader.engine.resolver.LinkResolver
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 
 object MediaStoreHelper {
+
+    const val DEFAULT_DOWNLOAD_RELATIVE_PATH = "Download/GhostMedia"
+    const val DEFAULT_AUDIO_RELATIVE_PATH = "Music/GhostMedia"
+    private const val EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY = "com.android.externalstorage.documents"
+    private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "opus", "flac", "wav", "ogg", "mka", "aac")
+    private val json = Json { ignoreUnknownKeys = true }
+
+    internal data class TaskFolderTarget(
+        val customTreeUri: String?,
+        val relativePath: String,
+        val fallbackDir: File?
+    )
 
     fun getAppDownloadDir(
         context: Context,
@@ -276,47 +292,358 @@ object MediaStoreHelper {
         }
     }
 
+    fun openTaskMedia(context: Context, task: DownloadTaskEntity) {
+        val outputFile = task.outputFilePath.takeIf { it.isNotBlank() }?.let(::File)
+        if (outputFile != null && outputFile.exists()) {
+            openFileWithExternalApp(context, outputFile, task.mimeType)
+            return
+        }
+
+        val exportedUris = parseExportedUris(task.exportedUrisJson)
+        val convertedFile = task.convertedAudioPath?.takeIf { it.isNotBlank() }?.let(::File)
+        val audioMime = convertedFile?.name?.let { LinkResolver.guessMimeFromFileName(it) }
+            ?: task.audioFormat.mimeType
+
+        val audioUris = selectAudioUriCandidates(exportedUris, convertedFile)
+        for (uriStr in audioUris) {
+            if (openUriWithExternalApp(context, uriStr, audioMime)) return
+        }
+
+        if (convertedFile != null && convertedFile.exists()) {
+            openFileWithExternalApp(context, convertedFile, audioMime)
+            return
+        }
+
+        for (uriStr in exportedUris) {
+            if (uriStr !in audioUris && openUriWithExternalApp(context, uriStr, task.mimeType)) {
+                return
+            }
+        }
+
+        runCatching {
+            Toast.makeText(context, "File no longer exists on device", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun openDefaultGhostMediaFolder(context: Context): Boolean {
+        val defaultDir = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                ?.let { File(it, "GhostMedia") }
+        }.getOrNull()
+        return openFolder(
+            context = context,
+            customTreeUri = null,
+            targetRelativePath = DEFAULT_DOWNLOAD_RELATIVE_PATH,
+            fallbackDir = defaultDir
+        )
+    }
+
+    fun openFolderForTask(context: Context, task: DownloadTaskEntity): Boolean {
+        val target = resolveTaskFolderTarget(task)
+        return openFolder(
+            context = context,
+            customTreeUri = target.customTreeUri,
+            targetRelativePath = target.relativePath,
+            fallbackDir = target.fallbackDir
+        )
+    }
+
     fun openContainingFolder(context: Context, file: File) {
         val folder = file.parentFile ?: return
-        if (!folder.exists()) return
+        val relPath = extractRelativePathFromFile(folder) ?: DEFAULT_DOWNLOAD_RELATIVE_PATH
+        openFolder(
+            context = context,
+            customTreeUri = null,
+            targetRelativePath = relPath,
+            fallbackDir = folder
+        )
+    }
 
-        val storageRoot = runCatching { Environment.getExternalStorageDirectory().canonicalPath }.getOrNull()
-        val folderPath = runCatching { folder.canonicalPath }.getOrDefault(folder.absolutePath)
+    fun openFolder(
+        context: Context,
+        customTreeUri: String? = null,
+        targetRelativePath: String = DEFAULT_DOWNLOAD_RELATIVE_PATH,
+        fallbackDir: File? = null
+    ): Boolean {
+        // 1) Configured SAF tree URI: resolve via buildDocumentUriUsingTree and launch ACTION_VIEW
+        if (!customTreeUri.isNullOrBlank()) {
+            val treeUri = runCatching { Uri.parse(customTreeUri.trim()) }.getOrNull()
+            if (treeUri != null) {
+                val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+                val docUri = if (!docId.isNullOrBlank()) {
+                    runCatching { DocumentsContract.buildDocumentUriUsingTree(treeUri, docId) }.getOrNull()
+                } else {
+                    treeUri
+                }
+                if (docUri != null) {
+                    if (tryStartFolderViewIntent(
+                            context = context,
+                            uri = docUri,
+                            mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
+                            grantUriPermissions = true
+                        )
+                    ) {
+                        return true
+                    }
+                    if (tryStartFolderViewIntent(
+                            context = context,
+                            uri = docUri,
+                            mimeType = "resource/folder",
+                            grantUriPermissions = true
+                        )
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
 
-        // 1) Try opening the exact directory via Android's DocumentsUI / Files app
-        if (storageRoot != null && folderPath.startsWith("$storageRoot/")) {
-            val relPath = folderPath.removePrefix("$storageRoot/")
-            val docUri = DocumentsContract.buildDocumentUri(
-                "com.android.externalstorage.documents",
-                "primary:$relPath"
+        // 2) Primary external storage DocumentsUI URI for the target relative path
+        val cleanRel = targetRelativePath.trim().trim('/').ifEmpty { DEFAULT_DOWNLOAD_RELATIVE_PATH }
+        val primaryDocUri = runCatching {
+            DocumentsContract.buildDocumentUri(
+                EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY,
+                buildPrimaryExternalDocumentId(cleanRel)
             )
-            val docIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (runCatching { context.startActivity(docIntent) }.isSuccess) return
-        }
-
-        // 2) Try third-party file manager directory intent via FileProvider
-        val folderUri = runCatching {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", folder)
         }.getOrNull()
-        if (folderUri != null) {
-            val resourceIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(folderUri, "resource/folder")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (runCatching { context.startActivity(resourceIntent) }.isSuccess) return
+        if (primaryDocUri != null &&
+            tryStartFolderViewIntent(
+                context = context,
+                uri = primaryDocUri,
+                mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
+                grantUriPermissions = false
+            )
+        ) {
+            return true
         }
 
-        // 3) Fallback to system Downloads viewer + path toast
-        Toast.makeText(context, "Saved in: ${folder.absolutePath}", Toast.LENGTH_LONG).show()
+        // 3) Third-party file manager directory intent ("resource/folder") via FileProvider or doc URI
+        val resolvedDir = resolveExistingOrCreatableFolder(fallbackDir, cleanRel)
+        if (resolvedDir != null) {
+            val folderUri = runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", resolvedDir)
+            }.getOrNull()
+            if (folderUri != null &&
+                tryStartFolderViewIntent(
+                    context = context,
+                    uri = folderUri,
+                    mimeType = "resource/folder",
+                    grantUriPermissions = true
+                )
+            ) {
+                return true
+            }
+        }
+        if (primaryDocUri != null &&
+            tryStartFolderViewIntent(
+                context = context,
+                uri = primaryDocUri,
+                mimeType = "resource/folder",
+                grantUriPermissions = false
+            )
+        ) {
+            return true
+        }
+
+        // 4) Final fallback: system Downloads viewer + path toast
+        val displayLocation = resolvedDir?.absolutePath ?: cleanRel
         runCatching {
+            Toast.makeText(context, "Saved in: $displayLocation", Toast.LENGTH_LONG).show()
+        }
+        return runCatching {
             val downloadsIntent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(downloadsIntent)
+            true
+        }.getOrDefault(false)
+    }
+
+    internal fun buildPrimaryExternalDocumentId(relativePath: String): String {
+        val clean = relativePath.trim().trim('/')
+        return if (clean.isEmpty()) "primary:" else "primary:$clean"
+    }
+
+    internal fun extractRelativePathFromFile(
+        folder: File,
+        storageRoot: File? = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+    ): String? {
+        val rootPath = storageRoot?.let {
+            runCatching { it.canonicalPath }.getOrDefault(it.absolutePath)
+        } ?: return null
+        val folderPath = runCatching { folder.canonicalPath }.getOrDefault(folder.absolutePath)
+        val relPath = when {
+            folderPath == rootPath -> ""
+            folderPath.startsWith("$rootPath/") -> folderPath.removePrefix("$rootPath/")
+            else -> return null
         }
+        val normalized = relPath.trimStart('/')
+        if (normalized.equals("Android/data", ignoreCase = true) ||
+            normalized.startsWith("Android/data/", ignoreCase = true) ||
+            normalized.equals("Android/obb", ignoreCase = true) ||
+            normalized.startsWith("Android/obb/", ignoreCase = true)
+        ) {
+            return null
+        }
+        return relPath
+    }
+
+    internal fun resolveTaskFolderTarget(
+        task: DownloadTaskEntity,
+        storageRoot: File? = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+    ): TaskFolderTarget {
+        val customFolderUri = runCatching {
+            json.decodeFromString<ProtocolDownloadConfig>(task.protocolMetadataJson)
+                .customFolderUri
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+
+        val outputFile = task.outputFilePath.takeIf { it.isNotBlank() }?.let(::File)
+        val convertedFile = task.convertedAudioPath?.takeIf { it.isNotBlank() }?.let(::File)
+        val outputExists = outputFile?.exists() == true
+
+        if (outputExists && outputFile != null) {
+            val parent = outputFile.parentFile
+            val rel = parent?.let { extractRelativePathFromFile(it, storageRoot) } ?: DEFAULT_DOWNLOAD_RELATIVE_PATH
+            return TaskFolderTarget(
+                customTreeUri = customFolderUri,
+                relativePath = rel,
+                fallbackDir = parent
+            )
+        }
+
+        if (convertedFile != null) {
+            val parent = convertedFile.parentFile
+            val rel = parent?.let { extractRelativePathFromFile(it, storageRoot) } ?: DEFAULT_AUDIO_RELATIVE_PATH
+            return TaskFolderTarget(
+                customTreeUri = null,
+                relativePath = rel,
+                fallbackDir = parent
+            )
+        }
+
+        if (customFolderUri != null) {
+            return TaskFolderTarget(
+                customTreeUri = customFolderUri,
+                relativePath = DEFAULT_DOWNLOAD_RELATIVE_PATH,
+                fallbackDir = outputFile?.parentFile
+            )
+        }
+
+        if (outputFile != null) {
+            val parent = outputFile.parentFile
+            val rel = parent?.let { extractRelativePathFromFile(it, storageRoot) } ?: DEFAULT_DOWNLOAD_RELATIVE_PATH
+            return TaskFolderTarget(
+                customTreeUri = null,
+                relativePath = rel,
+                fallbackDir = parent
+            )
+        }
+
+        val exportedUris = parseExportedUris(task.exportedUrisJson)
+        if (exportedUris.any(::isAudioUri)) {
+            return TaskFolderTarget(
+                customTreeUri = null,
+                relativePath = DEFAULT_AUDIO_RELATIVE_PATH,
+                fallbackDir = null
+            )
+        }
+
+        val category = LinkResolver.classifyCategory(task.fileName, task.mimeType)
+        return TaskFolderTarget(
+            customTreeUri = null,
+            relativePath = "$DEFAULT_DOWNLOAD_RELATIVE_PATH/${category.folderName}",
+            fallbackDir = null
+        )
+    }
+
+    internal fun parseExportedUris(exportedUrisJson: String): List<String> =
+        runCatching { json.decodeFromString<List<String>>(exportedUrisJson) }
+            .getOrDefault(emptyList())
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+    internal fun selectAudioUriCandidates(
+        exportedUris: List<String>,
+        convertedFile: File?
+    ): List<String> {
+        if (exportedUris.isEmpty()) return emptyList()
+        val convertedName = convertedFile?.name
+        return exportedUris.filter { uriStr ->
+            isAudioUri(uriStr) || (convertedName != null && uriStr.contains(convertedName, ignoreCase = true))
+        }
+    }
+
+    private fun isAudioUri(uriString: String): Boolean {
+        if (uriString.contains("/audio/", ignoreCase = true)) return true
+        val pathPart = uriString.substringBefore('?').substringBefore('#')
+        val ext = pathPart.substringAfterLast('.', "").lowercase()
+        return ext in AUDIO_EXTENSIONS
+    }
+
+    private fun openUriWithExternalApp(context: Context, uriString: String, mimeType: String?): Boolean {
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return false
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val file = uri.path?.let(::File) ?: return false
+            if (!file.exists()) return false
+            openFileWithExternalApp(context, file, mimeType)
+            return true
+        }
+        if (!uri.scheme.equals("content", ignoreCase = true)) return false
+
+        val exists = runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+        }.getOrDefault(false)
+        if (!exists) return false
+
+        val resolvedMime = mimeType?.takeIf { it.isNotBlank() }
+            ?: runCatching { context.contentResolver.getType(uri) }.getOrNull()
+            ?: "*/*"
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, resolvedMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(Intent.createChooser(intent, "Open with"))
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun tryStartFolderViewIntent(
+        context: Context,
+        uri: Uri,
+        mimeType: String,
+        grantUriPermissions: Boolean
+    ): Boolean {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(
+                if (grantUriPermissions) {
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_ACTIVITY_NEW_TASK
+                } else {
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+            )
+        }
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun resolveExistingOrCreatableFolder(fallbackDir: File?, cleanRel: String): File? {
+        if (fallbackDir != null && (fallbackDir.exists() || fallbackDir.mkdirs())) {
+            return fallbackDir
+        }
+        val storageCandidate = runCatching {
+            File(Environment.getExternalStorageDirectory(), cleanRel)
+        }.getOrNull()
+        if (storageCandidate != null && (storageCandidate.exists() || storageCandidate.mkdirs())) {
+            return storageCandidate
+        }
+        return fallbackDir?.parentFile?.takeIf { it.exists() }
     }
 
     fun formatBytes(bytes: Long): String {

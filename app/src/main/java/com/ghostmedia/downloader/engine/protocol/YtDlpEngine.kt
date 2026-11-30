@@ -49,6 +49,7 @@ data class YtDlpExecResult(
 internal data class ParsedYtDlpProgress(
     val downloadedBytes: Long,
     val totalBytes: Long,
+    val percent: Float,
     val speedBytesPerSec: Long
 )
 
@@ -111,7 +112,8 @@ class YtDlpEngine(
         runCatching { YoutubeDL.getInstance().version(ctx.applicationContext) }.getOrNull()
     },
     private val httpClient: OkHttpClient? = null,
-    private val shortUrlResolver: (suspend (url: String, proxyUrl: String?) -> String?)? = null
+    private val shortUrlResolver: (suspend (url: String, proxyUrl: String?) -> String?)? = null,
+    private val aria2cAvailabilityProvider: () -> Boolean = { false }
 ) {
     private val execScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeProcesses = ConcurrentHashMap<String, String>()
@@ -207,7 +209,8 @@ class YtDlpEngine(
                 downloadSubtitles = downloadSubtitles,
                 downloadPlaylist = downloadPlaylist,
                 speedLimitKbPerSec = speedLimitKbPerSec,
-                proxyUrl = proxyUrl
+                proxyUrl = proxyUrl,
+                aria2cAvailable = aria2cAvailabilityProvider()
             )
 
             val maskedProxyLabel = if (proxyUrl.isNullOrBlank()) {
@@ -273,9 +276,11 @@ class YtDlpEngine(
                         }
                     }
 
+                    val parsedLine = parseYtDlpProgressLine(trimmed)
                     val hasDownloadLine = trimmed.startsWith("[download]", ignoreCase = true) ||
                         trimmed.startsWith("[Merger]", ignoreCase = true) ||
                         trimmed.startsWith("[ExtractAudio]", ignoreCase = true) ||
+                        parsedLine != null ||
                         progress > 0f
                     if (hasDownloadLine) {
                         enteredDownloadPhase.set(true)
@@ -284,12 +289,12 @@ class YtDlpEngine(
                         }
                     }
 
-                    val parsedLine = parseYtDlpProgressLine(trimmed)
-                    val pctFraction = progress.coerceIn(0f, 100f) / 100.0
+                    val effectivePercent = parsedLine?.percent ?: progress.coerceIn(0f, 100f)
+                    val pctFraction = effectivePercent / 100.0
                     val total = parsedLine?.totalBytes?.takeIf { it > 0L } ?: knownTotalBytes
                     val downloaded = when {
                         parsedLine != null && parsedLine.downloadedBytes > 0L -> parsedLine.downloadedBytes
-                        total > 0L && progress > 0f -> (total * pctFraction).toLong()
+                        total > 0L && effectivePercent > 0f -> (total * pctFraction).toLong()
                         else -> 0L
                     }
                     val speed = parsedLine?.speedBytesPerSec?.takeIf { it > 0L } ?: run {
@@ -320,7 +325,7 @@ class YtDlpEngine(
                                                 startByte = 0L,
                                                 endByte = (total - 1L).coerceAtLeast(0L),
                                                 currentOffset = downloaded,
-                                                active = progress < 100f
+                                                active = effectivePercent < 100f
                                             )
                                         )
                                     } else {
@@ -601,6 +606,12 @@ class YtDlpEngine(
             return File(stagingDir, pattern).absolutePath
         }
 
+        internal fun shouldUseAria2c(aria2cAvailable: Boolean, proxyUrl: String?): Boolean {
+            if (!aria2cAvailable) return false
+            val trimmedProxy = proxyUrl?.trim().orEmpty()
+            return !trimmedProxy.startsWith("socks", ignoreCase = true)
+        }
+
         internal fun buildDownloadOptionPairs(
             outputTemplate: String,
             threadCount: Int,
@@ -608,7 +619,8 @@ class YtDlpEngine(
             downloadSubtitles: Boolean,
             downloadPlaylist: Boolean,
             speedLimitKbPerSec: Int,
-            proxyUrl: String?
+            proxyUrl: String?,
+            aria2cAvailable: Boolean = false
         ): List<Pair<String, String?>> = buildList {
             add("--ignore-config" to null)
             add("--newline" to null)
@@ -635,6 +647,17 @@ class YtDlpEngine(
                 add("--proxy" to trimmedProxy)
             } else {
                 add("--proxy=" to null)
+            }
+
+            if (shouldUseAria2c(aria2cAvailable, proxyUrl)) {
+                add("--downloader" to "http,https:libaria2c.so")
+                val aria2cArgs = buildString {
+                    append("aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1")
+                    if (speedLimitKbPerSec > 0) {
+                        append(" --max-overall-download-limit=${speedLimitKbPerSec}K")
+                    }
+                }
+                add("--downloader-args" to aria2cArgs)
             }
 
             add("-f" to resolveFormatSelector(selectedQualityId))
@@ -703,7 +726,8 @@ class YtDlpEngine(
             downloadSubtitles: Boolean,
             downloadPlaylist: Boolean,
             speedLimitKbPerSec: Int,
-            proxyUrl: String?
+            proxyUrl: String?,
+            aria2cAvailable: Boolean = false
         ): YoutubeDLRequest = YoutubeDLRequest(effectiveUrl).apply {
             buildDownloadOptionPairs(
                 outputTemplate = outputTemplate,
@@ -712,7 +736,8 @@ class YtDlpEngine(
                 downloadSubtitles = downloadSubtitles,
                 downloadPlaylist = downloadPlaylist,
                 speedLimitKbPerSec = speedLimitKbPerSec,
-                proxyUrl = proxyUrl
+                proxyUrl = proxyUrl,
+                aria2cAvailable = aria2cAvailable
             ).forEach { (flag, value) ->
                 if (value == null) {
                     addOption(flag)
@@ -1020,17 +1045,50 @@ class YtDlpEngine(
             RegexOption.IGNORE_CASE
         )
 
+        private val ARIA2C_PROGRESS_REGEX = Regex(
+            """\[#[0-9a-f]+\s+([0-9.]+)\s*([KMGT]?i?B)/([0-9.]+)\s*([KMGT]?i?B)\((\d+(?:\.\d+)?)%\)(?:.*?\bDL:\s*([0-9.]+)\s*([KMGT]?i?B)(?:/s)?)?""",
+            RegexOption.IGNORE_CASE
+        )
+
         internal fun parseYtDlpProgressLine(line: String?): ParsedYtDlpProgress? {
             if (line.isNullOrBlank()) return null
-            val match = YTDLP_PROGRESS_REGEX.find(line) ?: return null
-            val pct = match.groupValues[1].toDoubleOrNull()?.coerceIn(0.0, 100.0) ?: return null
-            val totalVal = match.groupValues[2].toDoubleOrNull() ?: return null
-            val totalUnit = match.groupValues[3]
+            YTDLP_PROGRESS_REGEX.find(line)?.let { match ->
+                val pct = match.groupValues[1].toDoubleOrNull()?.coerceIn(0.0, 100.0) ?: return null
+                val totalVal = match.groupValues[2].toDoubleOrNull() ?: return null
+                val totalUnit = match.groupValues[3]
+                val totalBytes = parseHumanSizeBytes(totalVal, totalUnit)
+                if (totalBytes <= 0L) return null
+                val downloadedBytes = ((totalBytes * pct) / 100.0).toLong().coerceIn(0L, totalBytes)
+                val speedVal = match.groupValues[4].toDoubleOrNull()
+                val speedUnit = match.groupValues[5]
+                val speedBytesPerSec = if (speedVal != null && speedUnit.isNotBlank()) {
+                    parseHumanSizeBytes(speedVal, speedUnit)
+                } else {
+                    0L
+                }
+                return ParsedYtDlpProgress(
+                    downloadedBytes = downloadedBytes,
+                    totalBytes = totalBytes,
+                    percent = pct.toFloat(),
+                    speedBytesPerSec = speedBytesPerSec
+                )
+            }
+            return parseAria2cProgressLine(line)
+        }
+
+        private fun parseAria2cProgressLine(line: String): ParsedYtDlpProgress? {
+            val match = ARIA2C_PROGRESS_REGEX.find(line) ?: return null
+            val dlVal = match.groupValues[1].toDoubleOrNull() ?: return null
+            val dlUnit = match.groupValues[2]
+            val totalVal = match.groupValues[3].toDoubleOrNull() ?: return null
+            val totalUnit = match.groupValues[4]
             val totalBytes = parseHumanSizeBytes(totalVal, totalUnit)
             if (totalBytes <= 0L) return null
-            val downloadedBytes = ((totalBytes * pct) / 100.0).toLong().coerceIn(0L, totalBytes)
-            val speedVal = match.groupValues[4].toDoubleOrNull()
-            val speedUnit = match.groupValues[5]
+            val downloadedBytes = parseHumanSizeBytes(dlVal, dlUnit).coerceIn(0L, totalBytes)
+            val pct = match.groupValues[5].toFloatOrNull()?.coerceIn(0f, 100f)
+                ?: ((downloadedBytes.toFloat() / totalBytes.toFloat()) * 100f).coerceIn(0f, 100f)
+            val speedVal = match.groupValues[6].toDoubleOrNull()
+            val speedUnit = match.groupValues[7]
             val speedBytesPerSec = if (speedVal != null && speedUnit.isNotBlank()) {
                 parseHumanSizeBytes(speedVal, speedUnit)
             } else {
@@ -1039,6 +1097,7 @@ class YtDlpEngine(
             return ParsedYtDlpProgress(
                 downloadedBytes = downloadedBytes,
                 totalBytes = totalBytes,
+                percent = pct,
                 speedBytesPerSec = speedBytesPerSec
             )
         }
