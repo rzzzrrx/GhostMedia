@@ -17,6 +17,7 @@ import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.model.TaskProxyMode
 import com.ghostmedia.downloader.data.settings.AppSettings
+import com.ghostmedia.downloader.data.settings.SettingsRepository
 import com.ghostmedia.downloader.engine.browser.AdBlocker
 import com.ghostmedia.downloader.engine.download.BandwidthEstimator
 import com.ghostmedia.downloader.engine.download.ChunkHttpException
@@ -50,11 +51,13 @@ import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -91,7 +94,10 @@ import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
@@ -1953,7 +1959,7 @@ class EngineUnitTest {
         val tmpDir = Files.createTempDirectory("ghost_yt_fail_cancel").toFile()
         try {
             val context = mockk<android.content.Context>(relaxed = true)
-            val destroyedIds = mutableListOf<String>()
+            val destroyedIds = CopyOnWriteArrayList<String>()
 
             // 1. Real stderr surfaced immediately on failure
             val failEngine = YtDlpEngine(
@@ -1982,14 +1988,19 @@ class EngineUnitTest {
             assertTrue(failure!!.message!!.contains("ERROR: [youtube] abc123: Video unavailable"))
 
             // 2. Resolution timeout invokes destroyProcessById and fails fast
+            val timeoutUnblock = CountDownLatch(1)
             val timeoutEngine = YtDlpEngine(
                 context = context,
                 resolutionTimeoutMs = 80L,
                 requestExecutor = { _, _, _ ->
-                    Thread.sleep(500L)
+                    timeoutUnblock.await(5, TimeUnit.SECONDS)
                     YtDlpExecResult(out = "", err = "", exitCode = 0)
                 },
-                processDestroyer = { pid -> destroyedIds.add(pid); true },
+                processDestroyer = { pid ->
+                    destroyedIds.add(pid)
+                    timeoutUnblock.countDown()
+                    true
+                },
                 versionProvider = { "2026.11.25" }
             )
 
@@ -2008,15 +2019,22 @@ class EngineUnitTest {
             assertTrue(destroyedIds.any { it.startsWith("yt_timeout_task_") })
 
             // 3. Cancellation destroys active processId immediately
+            val cancelExecStarted = CountDownLatch(1)
+            val cancelExecUnblock = CountDownLatch(1)
             val cancelEngine = YtDlpEngine(
                 context = context,
                 resolutionTimeoutMs = 10_000L,
                 requestExecutor = { _, _, callback ->
                     callback(0f, -1L, "[youtube] Extracting URL")
-                    Thread.sleep(500L)
+                    cancelExecStarted.countDown()
+                    cancelExecUnblock.await(5, TimeUnit.SECONDS)
                     YtDlpExecResult(out = "", err = "", exitCode = 0)
                 },
-                processDestroyer = { pid -> destroyedIds.add(pid); true },
+                processDestroyer = { pid ->
+                    destroyedIds.add(pid)
+                    cancelExecUnblock.countDown()
+                    true
+                },
                 versionProvider = { "2026.11.25" }
             )
 
@@ -2027,7 +2045,12 @@ class EngineUnitTest {
                     stagingDir = File(tmpDir, "cancel")
                 ) {}
             }
-            delay(50L)
+            withContext(Dispatchers.IO) {
+                assertTrue(
+                    "Expected yt-dlp executor to start before cancellation",
+                    cancelExecStarted.await(5, TimeUnit.SECONDS)
+                )
+            }
             job.cancelAndJoin()
             assertTrue(destroyedIds.any { it.startsWith("yt_cancel_task_") })
         } finally {
@@ -2296,15 +2319,21 @@ class EngineUnitTest {
 
             val dao = mockk<DownloadDao>(relaxed = true)
             every { dao.observeAll() } returns flowOf(emptyList())
-            coEvery { dao.getByStatuses(any()) } returns listOf(pausedTask)
+            coEvery { dao.getByStatuses(any()) } answers {
+                val statuses = firstArg<List<DownloadStatus>>()
+                if (DownloadStatus.PAUSED in statuses) listOf(pausedTask) else emptyList()
+            }
             coEvery { dao.getById("keep_task") } returns keepTask
             coEvery { dao.getById("del_task") } returns delTask
             coEvery { dao.getById("paused_task") } returns pausedTask
 
+            val settingsRepository = mockk<SettingsRepository>(relaxed = true)
+            every { settingsRepository.settings } returns flowOf(AppSettings())
+
             val orchestrator = DownloadOrchestrator(
                 context = context,
                 dao = dao,
-                settingsRepository = mockk(relaxed = true),
+                settingsRepository = settingsRepository,
                 linkResolver = LinkResolver(OkHttpClient()),
                 downloadEngine = SegmentedDownloadEngine(OkHttpClient()),
                 ffmpegConverter = FfmpegAudioConverter()
