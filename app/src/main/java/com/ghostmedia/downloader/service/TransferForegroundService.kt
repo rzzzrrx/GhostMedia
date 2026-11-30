@@ -1,5 +1,6 @@
 package com.ghostmedia.downloader.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,12 +8,15 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.ghostmedia.downloader.GhostMediaApp
 import com.ghostmedia.downloader.MainActivity
+import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.DownloadStatus
 import com.ghostmedia.downloader.util.MediaStoreHelper
 import kotlinx.coroutines.CoroutineScope
@@ -142,10 +146,14 @@ class TransferForegroundService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "ghostmedia_transfers"
+        const val FINISHED_CHANNEL_ID = "downloads_finished"
         private const val NOTIFICATION_ID = 4201
         private const val QUEUED_NOTIFICATION_ID = 4202
+        private const val FINISHED_SUMMARY_NOTIFICATION_ID = 4203
+        private const val FINISHED_GROUP_KEY = "com.ghostmedia.downloader.FINISHED_DOWNLOADS"
 
         fun showQueuedNotification(context: Context, count: Int) {
+            if (!hasPostNotificationsPermission(context)) return
             createNotificationChannel(context)
             val openIntent = buildViewDownloadsPendingIntent(context)
             val body = if (count > 1) {
@@ -161,8 +169,114 @@ class TransferForegroundService : Service() {
                 .addAction(0, "View downloads", openIntent)
                 .setAutoCancel(true)
                 .build()
-            context.getSystemService(NotificationManager::class.java)
-                ?.notify(QUEUED_NOTIFICATION_ID, notification)
+            notifySafely(context, QUEUED_NOTIFICATION_ID, notification)
+        }
+
+        fun showTaskFinishedNotification(context: Context, task: DownloadTaskEntity) {
+            val isCompleted = task.status == DownloadStatus.COMPLETED
+            val isFailed = task.status == DownloadStatus.FAILED
+            if (!isCompleted && !isFailed) return
+            if (!hasPostNotificationsPermission(context)) return
+
+            createFinishedNotificationChannel(context)
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            val openIntent = buildViewDownloadsPendingIntent(context)
+
+            val displayName = task.fileName.ifBlank { "Download" }
+            val title = if (isCompleted) "Download complete" else "Download failed"
+            val body = if (isCompleted) {
+                displayName
+            } else {
+                val firstErrorLine = task.errorMessage
+                    ?.lineSequence()
+                    ?.firstOrNull { it.isNotBlank() }
+                    ?.trim()
+                if (!firstErrorLine.isNullOrBlank()) {
+                    "$displayName • $firstErrorLine"
+                } else {
+                    displayName
+                }
+            }
+
+            val notification = NotificationCompat.Builder(context, FINISHED_CHANNEL_ID)
+                .setSmallIcon(
+                    if (isCompleted) android.R.drawable.stat_sys_download_done
+                    else android.R.drawable.stat_notify_error
+                )
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setContentIntent(openIntent)
+                .setOngoing(false)
+                .setAutoCancel(true)
+                .setGroup(FINISHED_GROUP_KEY)
+                .build()
+
+            val itemId = finishedNotificationId(task.id)
+            if (!notifySafely(nm, itemId, notification)) return
+
+            val activeCount = runCatching {
+                nm.activeNotifications.count { sbn ->
+                    sbn.id != NOTIFICATION_ID &&
+                        sbn.id != QUEUED_NOTIFICATION_ID &&
+                        sbn.id != FINISHED_SUMMARY_NOTIFICATION_ID &&
+                        sbn.notification.group == FINISHED_GROUP_KEY
+                }
+            }.getOrDefault(1).coerceAtLeast(1)
+
+            if (activeCount < 2) {
+                runCatching { nm.cancel(FINISHED_SUMMARY_NOTIFICATION_ID) }
+                return
+            }
+
+            val summaryText = "$activeCount downloads finished"
+
+            val summaryNotification = NotificationCompat.Builder(context, FINISHED_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("GhostMedia Downloads")
+                .setContentText(summaryText)
+                .setStyle(
+                    NotificationCompat.InboxStyle()
+                        .setBigContentTitle("GhostMedia Downloads")
+                        .setSummaryText(summaryText)
+                )
+                .setContentIntent(openIntent)
+                .setOngoing(false)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setGroup(FINISHED_GROUP_KEY)
+                .setGroupSummary(true)
+                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
+                .build()
+
+            notifySafely(nm, FINISHED_SUMMARY_NOTIFICATION_ID, summaryNotification)
+        }
+
+        private fun finishedNotificationId(taskId: String): Int {
+            val nonNegativeHash = taskId.hashCode() and 0x0FFFFFFF
+            return 10_000 + (nonNegativeHash % 1_000_000)
+        }
+
+        private fun hasPostNotificationsPermission(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+            return ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        private fun notifySafely(context: Context, id: Int, notification: Notification): Boolean {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return false
+            return notifySafely(nm, id, notification)
+        }
+
+        private fun notifySafely(nm: NotificationManager, id: Int, notification: Notification): Boolean {
+            return try {
+                nm.notify(id, notification)
+                true
+            } catch (_: SecurityException) {
+                false
+            }
         }
 
         private fun buildViewDownloadsPendingIntent(context: Context): PendingIntent {
@@ -179,13 +293,26 @@ class TransferForegroundService : Service() {
 
         private fun createNotificationChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val channel = NotificationChannel(
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return
+                val transferChannel = NotificationChannel(
                     CHANNEL_ID,
                     "Downloads & FFmpeg Conversions",
                     NotificationManager.IMPORTANCE_LOW
                 )
+                nm.createNotificationChannel(transferChannel)
+                createFinishedNotificationChannel(context)
+            }
+        }
+
+        private fun createFinishedNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val finishedChannel = NotificationChannel(
+                    FINISHED_CHANNEL_ID,
+                    "Finished Downloads",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
                 context.getSystemService(NotificationManager::class.java)
-                    ?.createNotificationChannel(channel)
+                    ?.createNotificationChannel(finishedChannel)
             }
         }
     }

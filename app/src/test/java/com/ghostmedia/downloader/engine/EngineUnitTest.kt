@@ -2364,4 +2364,152 @@ class EngineUnitTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `normalizeYtDlpUrl canonicalizes bilibili com mobile and localized video links while leaving bilibili tv unchanged`() {
+        assertEquals(
+            "https://www.bilibili.com/video/BV1XFypz2EbJ?p=1",
+            YtDlpEngine.normalizeYtDlpUrl(
+                "https://www.bilibili.com/en/video/BV1XFypz2EbJ/?buvid=abc&p=1&share_source=COPY"
+            )
+        )
+        assertEquals(
+            "https://www.bilibili.com/video/BV1XFypz2EbJ",
+            YtDlpEngine.normalizeYtDlpUrl(
+                "https://www.bilibili.com/id/video/BV1XFypz2EbJ/?share_source=COPY"
+            )
+        )
+        assertEquals(
+            "https://www.bilibili.com/video/BV1XFypz2EbJ?p=2",
+            YtDlpEngine.normalizeYtDlpUrl(
+                "https://bilibili.com/zh-Hans/video/BV1XFypz2EbJ/?p=2&spm_id_from=333.1007"
+            )
+        )
+        assertEquals(
+            "https://www.bilibili.com/video/BV1XFypz2EbJ",
+            YtDlpEngine.normalizeYtDlpUrl("https://m.bilibili.com/video/BV1XFypz2EbJ")
+        )
+        assertEquals(
+            "https://www.bilibili.tv/en/video/12345",
+            YtDlpEngine.normalizeYtDlpUrl("https://www.bilibili.tv/en/video/12345")
+        )
+        assertEquals(
+            "https://www.youtube.com/watch?v=u_QS0sjg6YU&t=42",
+            YtDlpEngine.normalizeYtDlpUrl("https://youtu.be/u_QS0sjg6YU?t=42")
+        )
+    }
+
+    @Test
+    fun `yt-dlp expands bilibili short links via MockWebServer and stub resolver and logs canonicalized URL`() = runTest {
+        // 1. MockWebServer: HEAD returns 405 -> falls back to GET without reading body -> 302 Location
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(405))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .addHeader(
+                    "Location",
+                    "https://www.bilibili.com/en/video/BV1XFypz2EbJ/?buvid=abc&p=1&share_source=COPY"
+                )
+        )
+        // Hop 1 (HEAD -> 302 to b23.tv) -> Hop 2 (HEAD -> 302 to localized bilibili.com)
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .addHeader("Location", "http://b23.tv:${server.port}/hop2")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .addHeader(
+                    "Location",
+                    "https://m.bilibili.com/zh-Hans/video/BV1XFypz2EbJ/?p=3&vd_source=xyz"
+                )
+        )
+        // Failure fallback case: 500 on both HEAD and GET
+        server.enqueue(MockResponse().setResponseCode(500))
+        server.enqueue(MockResponse().setResponseCode(500))
+        server.start()
+
+        val tmpDir = Files.createTempDirectory("ghost_bili_short_test").toFile()
+        try {
+            val loopbackClient = OkHttpClient.Builder()
+                .dns { listOf(InetAddress.getLoopbackAddress()) }
+                .build()
+
+            val expandedFromGet = YtDlpEngine.expandBilibiliShortUrl(
+                rawUrl = "http://bili2233.cn:${server.port}/DBUP0HL",
+                httpClient = loopbackClient
+            )
+            assertEquals(
+                "https://www.bilibili.com/video/BV1XFypz2EbJ?p=1",
+                YtDlpEngine.normalizeYtDlpUrl(expandedFromGet)
+            )
+            assertEquals("HEAD", server.takeRequest().method)
+            assertEquals("GET", server.takeRequest().method)
+
+            val expandedMultiHop = YtDlpEngine.expandBilibiliShortUrl(
+                rawUrl = "http://bili2233.cn:${server.port}/DBUP0HL",
+                httpClient = loopbackClient
+            )
+            assertEquals(
+                "https://www.bilibili.com/video/BV1XFypz2EbJ?p=3",
+                YtDlpEngine.normalizeYtDlpUrl(expandedMultiHop)
+            )
+            assertEquals("HEAD", server.takeRequest().method)
+            assertEquals("HEAD", server.takeRequest().method)
+
+            val failedFallbackInput = "http://b23.tv:${server.port}/broken"
+            assertEquals(
+                failedFallbackInput,
+                YtDlpEngine.expandBilibiliShortUrl(failedFallbackInput, loopbackClient)
+            )
+
+            // 2. YtDlpEngine.download with stub shortUrlResolver + YT_RESOLVE log verification
+            val context = mockk<android.content.Context>(relaxed = true)
+            val logs = mutableListOf<String>()
+            val capturedCmdUrls = mutableListOf<String>()
+            val engine = YtDlpEngine(
+                context = context,
+                logger = { _, msg -> synchronized(logs) { logs.add(msg) } },
+                shortUrlResolver = { url, _ ->
+                    if (url.contains("fail")) throw IOException("Network error")
+                    "https://www.bilibili.com/en/video/BV1XFypz2EbJ/?buvid=abc&p=1&share_source=COPY"
+                },
+                requestExecutor = { req, _, callback ->
+                    capturedCmdUrls.add(req.buildCommand().last())
+                    val outFile = File(tmpDir, "bili.mp4").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+                    callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
+                    YtDlpExecResult(out = "", err = "", exitCode = 0)
+                },
+                versionProvider = { "2026.11.25" }
+            )
+
+            engine.download(
+                taskId = "bili_short_ok",
+                originalUrl = "https://bili2233.cn/DBUP0HL",
+                stagingDir = File(tmpDir, "ok")
+            ) {}
+
+            assertEquals("https://www.bilibili.com/video/BV1XFypz2EbJ?p=1", capturedCmdUrls.last())
+            assertTrue(
+                "Expected YT_RESOLVE log with canonicalized URL, got: $logs",
+                logs.any {
+                    it.contains("Canonicalized yt-dlp URL") &&
+                        it.contains("https://www.bilibili.com/video/BV1XFypz2EbJ?p=1")
+                }
+            )
+
+            // 3. YtDlpEngine.download falls back cleanly to original URL if short-link expansion fails
+            engine.download(
+                taskId = "bili_short_fail",
+                originalUrl = "https://b23.tv/fail123",
+                stagingDir = File(tmpDir, "fail")
+            ) {}
+            assertEquals("https://b23.tv/fail123", capturedCmdUrls.last())
+        } finally {
+            server.shutdown()
+            tmpDir.deleteRecursively()
+        }
+    }
 }

@@ -2,6 +2,7 @@ package com.ghostmedia.downloader.engine
 
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.ghostmedia.downloader.data.db.DownloadDao
 import com.ghostmedia.downloader.data.db.DownloadTaskEntity
@@ -336,12 +337,12 @@ class DownloadOrchestrator(
                 dao.upsert(entity)
             }
         } catch (e: Exception) {
-            dao.upsert(
-                placeholder.copy(
-                    status = DownloadStatus.FAILED,
-                    errorMessage = DownloadErrorFormatter.format(e).toDisplayMessage()
-                )
+            val failedTask = placeholder.copy(
+                status = DownloadStatus.FAILED,
+                errorMessage = DownloadErrorFormatter.format(e).toDisplayMessage()
             )
+            dao.upsert(failedTask)
+            notifyTaskFinished(failedTask)
         }
     }
 
@@ -409,7 +410,7 @@ class DownloadOrchestrator(
             }
 
             if (LinkResolver.isYtDlpUrl(trimmedUrl)) {
-                val normalized = YtDlpEngine.normalizeYouTubeUrl(trimmedUrl)
+                val normalized = normalizeAndLogYtDlpUrl(trimmedUrl)
                 dao.update(
                     existing.copy(
                         originalUrl = normalized,
@@ -449,7 +450,7 @@ class DownloadOrchestrator(
                 ).first()
 
                 if (resolved.sourceType == SourceType.YTDLP) {
-                    val normalized = YtDlpEngine.normalizeYouTubeUrl(resolved.originalUrl)
+                    val normalized = normalizeAndLogYtDlpUrl(resolved.originalUrl)
                     dao.update(
                         existing.copy(
                             originalUrl = normalized,
@@ -465,7 +466,7 @@ class DownloadOrchestrator(
                 }
 
                 if (existing.totalBytes > 0L && resolved.totalBytes > 0L && existing.totalBytes != resolved.totalBytes) {
-                    dao.update(
+                    finishTaskWithStatus(
                         existing.copy(
                             status = DownloadStatus.FAILED,
                             errorMessage = "Link mismatch: new URL is ${MediaStoreHelper.formatBytes(resolved.totalBytes)}, " +
@@ -477,7 +478,7 @@ class DownloadOrchestrator(
                 }
 
                 if (existing.downloadedBytes > 0L && !resolved.supportsRange) {
-                    dao.update(
+                    finishTaskWithStatus(
                         existing.copy(
                             status = DownloadStatus.FAILED,
                             errorMessage = "Resume unsupported: new URL server does not support HTTP Range requests.\n" +
@@ -520,7 +521,7 @@ class DownloadOrchestrator(
                 )
                 scheduleNextQueuedTasks()
             } catch (e: Exception) {
-                dao.update(
+                finishTaskWithStatus(
                     existing.copy(
                         status = DownloadStatus.FAILED,
                         speedBytesPerSec = 0L,
@@ -617,7 +618,7 @@ class DownloadOrchestrator(
         rawUrl: String,
         options: EnqueueOptions
     ) {
-        val normalizedUrl = YtDlpEngine.normalizeYouTubeUrl(rawUrl)
+        val normalizedUrl = normalizeAndLogYtDlpUrl(rawUrl)
         val displayName = options.customFileName
             ?.takeIf { it.isNotBlank() }
             ?.let { LinkResolver.sanitizeFileName(it) }
@@ -902,6 +903,7 @@ class DownloadOrchestrator(
                         speedLimitKbPerSec = settings.speedLimitKbPerSec,
                         proxyUrl = effectiveProxy.toProxyUrl(),
                         knownTotalBytes = currentTask.totalBytes,
+                        httpClientOverride = clientOverride,
                         onTitleDiscovered = { discoveredName ->
                             val row = dao.getById(taskId) ?: currentTask
                             dao.update(row.copy(fileName = discoveredName))
@@ -984,7 +986,7 @@ class DownloadOrchestrator(
                 )
                 if (!verification.matched) {
                     val latestFailed = dao.getById(taskId) ?: currentTask
-                    dao.update(
+                    finishTaskWithStatus(
                         latestFailed.copy(
                             status = DownloadStatus.FAILED,
                             speedBytesPerSec = 0L,
@@ -1067,7 +1069,7 @@ class DownloadOrchestrator(
             if (latest.autoConvertToAudio && LinkResolver.isLikelyVideoFile(latest.fileName, latest.mimeType)) {
                 runConversionForTask(latest)
             } else {
-                dao.update(
+                finishTaskWithStatus(
                     latest.copy(
                         status = DownloadStatus.COMPLETED,
                         speedBytesPerSec = 0L,
@@ -1081,7 +1083,7 @@ class DownloadOrchestrator(
             throw ce
         } catch (e: Exception) {
             val latest = dao.getById(taskId) ?: initialTask
-            dao.update(
+            finishTaskWithStatus(
                 latest.copy(
                     status = DownloadStatus.FAILED,
                     speedBytesPerSec = 0L,
@@ -1134,7 +1136,7 @@ class DownloadOrchestrator(
                 runCatching { addAll(json.decodeFromString<List<String>>(latest.exportedUrisJson)) }
                 if (audioUri != null) add(audioUri.toString())
             }
-            dao.update(
+            finishTaskWithStatus(
                 latest.copy(
                     status = DownloadStatus.COMPLETED,
                     speedBytesPerSec = 0L,
@@ -1147,7 +1149,7 @@ class DownloadOrchestrator(
             )
         }.onFailure { err ->
             val latest = dao.getById(task.id) ?: task
-            dao.update(
+            finishTaskWithStatus(
                 latest.copy(
                     status = DownloadStatus.COMPLETED,
                     speedBytesPerSec = 0L,
@@ -1156,6 +1158,28 @@ class DownloadOrchestrator(
                     completedAt = System.currentTimeMillis()
                 )
             )
+        }
+    }
+
+    private fun normalizeAndLogYtDlpUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        val normalized = YtDlpEngine.normalizeYtDlpUrl(trimmed)
+        if (normalized != trimmed) {
+            runCatching {
+                Log.d(YtDlpEngine.LOG_TAG, "Canonicalized yt-dlp URL: $trimmed -> $normalized")
+            }
+        }
+        return normalized
+    }
+
+    private suspend fun finishTaskWithStatus(task: DownloadTaskEntity) {
+        dao.update(task)
+        notifyTaskFinished(task)
+    }
+
+    private fun notifyTaskFinished(task: DownloadTaskEntity) {
+        runCatching {
+            TransferForegroundService.showTaskFinishedNotification(context, task)
         }
     }
 

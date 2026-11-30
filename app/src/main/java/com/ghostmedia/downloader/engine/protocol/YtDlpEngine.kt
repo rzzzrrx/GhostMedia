@@ -22,12 +22,18 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
+import java.net.Inet4Address
 import java.net.URI
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
@@ -102,7 +108,9 @@ class YtDlpEngine(
     },
     private val versionProvider: (Context) -> String? = { ctx ->
         runCatching { YoutubeDL.getInstance().version(ctx.applicationContext) }.getOrNull()
-    }
+    },
+    private val httpClient: OkHttpClient? = null,
+    private val shortUrlResolver: (suspend (url: String, proxyUrl: String?) -> String?)? = null
 ) {
     private val execScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeProcesses = ConcurrentHashMap<String, String>()
@@ -162,11 +170,16 @@ class YtDlpEngine(
         speedLimitKbPerSec: Int = 0,
         proxyUrl: String? = null,
         knownTotalBytes: Long = -1L,
+        httpClientOverride: OkHttpClient? = null,
         onTitleDiscovered: suspend (String) -> Unit = {},
         onDownloadStarted: suspend () -> Unit = {},
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
     ): YtDlpDownloadResult = withContext(Dispatchers.IO) {
-        val normalizedUrl = normalizeYouTubeUrl(originalUrl)
+        val normalizedUrl = resolveAndNormalizeUrl(
+            rawUrl = originalUrl,
+            proxyUrl = proxyUrl,
+            httpClientOverride = httpClientOverride
+        )
         val effectiveUrl = if (downloadPlaylist) {
             normalizedUrl
         } else {
@@ -427,6 +440,39 @@ class YtDlpEngine(
         }
     }
 
+    internal suspend fun resolveAndNormalizeUrl(
+        rawUrl: String,
+        proxyUrl: String? = null,
+        httpClientOverride: OkHttpClient? = null
+    ): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return trimmed
+
+        val expanded = if (isBilibiliShortHost(trimmed)) {
+            val customResolved = if (shortUrlResolver != null) {
+                runCatching { shortUrlResolver.invoke(trimmed, proxyUrl) }.getOrNull()
+            } else {
+                null
+            }
+            when {
+                !customResolved.isNullOrBlank() -> customResolved.trim()
+                shortUrlResolver != null -> trimmed
+                else -> {
+                    val client = httpClientOverride ?: httpClient ?: defaultRedirectHttpClient
+                    expandBilibiliShortUrl(trimmed, client)
+                }
+            }
+        } else {
+            trimmed
+        }
+
+        val canonical = normalizeYtDlpUrl(expanded)
+        if (canonical != trimmed) {
+            logger(false, "Canonicalized yt-dlp URL: $trimmed -> $canonical")
+        }
+        return canonical
+    }
+
     private suspend fun executeCancellable(
         request: YoutubeDLRequest,
         processId: String,
@@ -466,9 +512,34 @@ class YtDlpEngine(
         internal const val DEFAULT_CONCURRENT_FRAGMENTS = 4
         internal const val DEFAULT_RESOLUTION_TIMEOUT_MS = 60_000L
         private const val MAX_CAPTURED_LOG_LINES = 80
+        private const val MAX_SHORT_LINK_HOPS = 3
+        private const val SHORT_LINK_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         private val SUBTITLE_EXTENSIONS = setOf("srt", "vtt", "ass", "ssa", "lrc", "ttml")
         private val TEMP_EXTENSIONS = setOf("part", "ytdl", "tmp")
+        private val BILIBILI_CANONICAL_HOSTS = setOf("bilibili.com", "www.bilibili.com", "m.bilibili.com")
+        private val BILIBILI_SHORT_HOSTS = setOf("bili2233.cn", "b23.tv")
+        private val BILIBILI_LANG_VIDEO_PREFIX_REGEX = Regex(
+            """^/[A-Za-z]{2,4}(?:-[A-Za-z0-9]{2,8})*(?=/video(?:/|$))""",
+            RegexOption.IGNORE_CASE
+        )
+        private val BILIBILI_TRACKING_PARAMS = setOf(
+            "buvid", "buvid3", "share_source", "share_medium", "share_plat",
+            "share_session_id", "share_tag", "share_times", "share_from",
+            "spm_id_from", "from_spmid", "bbid", "vd_source", "plat_id",
+            "unique_k", "is_story_h5", "timestamp", "ts", "mid", "up_id",
+            "refer_from", "launch_id", "csource", "seid", "from", "trackid",
+            "jump_opus"
+        )
+        private val defaultRedirectHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .dns { hostname ->
+                    val addresses = Dns.SYSTEM.lookup(hostname)
+                    addresses.filterIsInstance<Inet4Address>().ifEmpty { addresses }
+                }
+                .build()
+        }
         private val BARE_CLASS_NAME_REGEX = Regex("""^[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)+$""")
         private val DESTINATION_PREFIX_REGEX = Regex(
             """^\[(?:download|ExtractAudio)]\s+Destination:\s+(.+)$""",
@@ -739,6 +810,133 @@ class YtDlpEngine(
             }
             val fragment = uri.rawFragment?.takeIf { it.isNotBlank() }?.let { "#$it" }.orEmpty()
             return "https://www.youtube.com/watch?$query$fragment"
+        }
+
+        /**
+         * Canonicalizes yt-dlp URLs (extending [normalizeYouTubeUrl]):
+         * - `youtu.be/<id>` -> `https://www.youtube.com/watch?v=<id>`
+         * - `bilibili.com`, `www.bilibili.com`, `m.bilibili.com` -> `www.bilibili.com`,
+         *   strips single language prefix before `/video/` (e.g. `/en/video/BV...` -> `/video/BV...`),
+         *   and drops tracking query parameters while preserving `p=` if present.
+         * - Leaves `bilibili.tv` URLs untouched.
+         */
+        fun normalizeYtDlpUrl(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isBlank()) return trimmed
+
+            val ytNormalized = normalizeYouTubeUrl(trimmed)
+            if (ytNormalized != trimmed) return ytNormalized
+
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+            val rawHost = uri.host?.lowercase() ?: return trimmed
+            if (rawHost !in BILIBILI_CANONICAL_HOSTS) return trimmed
+
+            val rawPath = uri.rawPath.orEmpty()
+            val strippedLangPath = BILIBILI_LANG_VIDEO_PREFIX_REGEX.replaceFirst(rawPath, "")
+            val isVideoPath = strippedLangPath.startsWith("/video/", ignoreCase = true) ||
+                strippedLangPath.equals("/video", ignoreCase = true)
+            val normalizedPath = if (isVideoPath) {
+                strippedLangPath.trimEnd('/')
+            } else {
+                strippedLangPath
+            }
+
+            val rawQuery = uri.rawQuery.orEmpty()
+            val keptParams = if (rawQuery.isBlank()) {
+                emptyList()
+            } else {
+                val params = rawQuery.split('&').filter { it.isNotBlank() }
+                if (isVideoPath) {
+                    params.filter { param ->
+                        val key = param.substringBefore('=')
+                        val value = param.substringAfter('=', "")
+                        key == "p" && value.isNotBlank()
+                    }
+                } else {
+                    params.filterNot { param ->
+                        val key = param.substringBefore('=').lowercase()
+                        key in BILIBILI_TRACKING_PARAMS ||
+                            key.startsWith("share_") ||
+                            key.startsWith("utm_")
+                    }
+                }
+            }
+
+            val queryStr = if (keptParams.isNotEmpty()) "?${keptParams.joinToString("&")}" else ""
+            val fragment = uri.rawFragment?.takeIf { it.isNotBlank() }?.let { "#$it" }.orEmpty()
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            return "https://www.bilibili.com$portPart$normalizedPath$queryStr$fragment"
+        }
+
+        internal fun isBilibiliShortHost(rawUrl: String): Boolean {
+            val host = runCatching { URI(rawUrl.trim()).host?.lowercase()?.removePrefix("www.") }
+                .getOrNull()
+                ?: return false
+            return host in BILIBILI_SHORT_HOSTS
+        }
+
+        /**
+         * Expands `bili2233.cn` / `b23.tv` short links up to [maxHops] redirects using non-following
+         * HEAD requests (falling back to GET without reading the body when HEAD does not return 3xx).
+         * Falls back cleanly to [rawUrl] if expansion fails.
+         */
+        internal fun expandBilibiliShortUrl(
+            rawUrl: String,
+            httpClient: OkHttpClient,
+            maxHops: Int = MAX_SHORT_LINK_HOPS
+        ): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isBlank() || !isBilibiliShortHost(trimmed)) return trimmed
+
+            val noFollowClient = httpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .build()
+
+            return runCatching {
+                var current = trimmed
+                for (hop in 0 until maxHops) {
+                    if (!isBilibiliShortHost(current)) break
+
+                    var location: String? = null
+                    var baseHttpUrl: HttpUrl? = null
+
+                    val headReq = Request.Builder()
+                        .url(current)
+                        .header("User-Agent", SHORT_LINK_USER_AGENT)
+                        .head()
+                        .build()
+                    noFollowClient.newCall(headReq).execute().use { resp ->
+                        baseHttpUrl = resp.request.url
+                        if (resp.code in 300..399) {
+                            location = resp.header("Location")?.trim()?.takeIf { it.isNotEmpty() }
+                        }
+                    }
+
+                    if (location == null) {
+                        val getReq = Request.Builder()
+                            .url(current)
+                            .header("User-Agent", SHORT_LINK_USER_AGENT)
+                            .get()
+                            .build()
+                        noFollowClient.newCall(getReq).execute().use { resp ->
+                            baseHttpUrl = resp.request.url
+                            if (resp.code in 300..399) {
+                                location = resp.header("Location")?.trim()?.takeIf { it.isNotEmpty() }
+                            }
+                        }
+                    }
+
+                    val rawLoc = location ?: break
+                    val nextUrl = baseHttpUrl?.resolve(rawLoc)?.toString()
+                        ?: runCatching { URI(current).resolve(rawLoc).toString() }.getOrNull()
+                    if (nextUrl.isNullOrBlank() || nextUrl == current) break
+                    current = nextUrl
+                }
+                current
+            }.getOrElse { trimmed }
         }
 
         internal fun buildFailureMessage(
