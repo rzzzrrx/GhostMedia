@@ -2481,8 +2481,12 @@ class EngineUnitTest {
                     "https://www.bilibili.com/en/video/BV1XFypz2EbJ/?buvid=abc&p=1&share_source=COPY"
                 },
                 requestExecutor = { req, _, callback ->
-                    capturedCmdUrls.add(req.buildCommand().last())
-                    val outFile = File(tmpDir, "bili.mp4").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+                    val cmd = req.buildCommand()
+                    capturedCmdUrls.add(cmd.last())
+                    val outIdx = cmd.indexOf("-o")
+                    assertTrue(outIdx >= 0 && outIdx + 1 < cmd.size)
+                    val stagingDir = File(cmd[outIdx + 1]).parentFile!!
+                    val outFile = File(stagingDir, "bili.mp4").apply { writeBytes(byteArrayOf(1, 2, 3)) }
                     callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
                     YtDlpExecResult(out = "", err = "", exitCode = 0)
                 },
