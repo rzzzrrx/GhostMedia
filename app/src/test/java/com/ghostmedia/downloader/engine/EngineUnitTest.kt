@@ -38,6 +38,8 @@ import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
 import com.ghostmedia.downloader.engine.protocol.HlsParser
 import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import com.ghostmedia.downloader.engine.protocol.YtDlpExecResult
+import com.ghostmedia.downloader.engine.protocol.YtDlpJsonParseResult
+import com.ghostmedia.downloader.engine.protocol.YtDlpRemuxResult
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.MegaCrypto
@@ -2523,186 +2525,384 @@ class EngineUnitTest {
     }
 
     @Test
-    fun `yt-dlp adds aria2c downloader and args for direct and HTTP-proxy downloads when enabled`() = runTest {
-        val directOpts = YtDlpEngine.buildDownloadOptionPairs(
-            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
-            threadCount = 0,
-            selectedQualityId = "best",
-            downloadSubtitles = false,
-            downloadPlaylist = false,
-            speedLimitKbPerSec = 0,
-            proxyUrl = null,
-            aria2cAvailable = true
-        )
-        assertTrue(directOpts.any { it.first == "--downloader" && it.second == "http:libaria2c.so" })
-        assertTrue(
-            directOpts.any {
-                it.first == "--downloader-args" &&
-                    it.second == "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1"
+    fun `yt-dlp fast-path JSON parser accepts single audio and dual Bilibili DASH while rejecting HLS, fragments, live, and playlists`() {
+        // 1. Single-stream audio (top-level format object)
+        val audioJson = """
+            {
+              "id": "track01",
+              "title": "Demo: Song / Mix?",
+              "ext": "m4a",
+              "protocol": "https",
+              "url": "https://cdn.example.com/audio.m4a",
+              "vcodec": "none",
+              "acodec": "mp4a.40.2",
+              "filesize": 1048576,
+              "cookies": "session=abc123",
+              "http_headers": {
+                "User-Agent": "TestUA/1.0",
+                "Referer": "https://www.bilibili.com/"
+              }
             }
-        )
+        """.trimIndent()
+        val parsedAudio = YtDlpEngine.parseFastPathJson(audioJson)
+        assertTrue(parsedAudio is YtDlpJsonParseResult.Eligible)
+        val audioPlan = (parsedAudio as YtDlpJsonParseResult.Eligible).plan
+        assertEquals("Demo: Song / Mix?", audioPlan.title)
+        assertEquals(1, audioPlan.streams.size)
+        assertEquals("m4a", audioPlan.streams[0].ext)
+        assertEquals("https", audioPlan.streams[0].protocol)
+        assertEquals("TestUA/1.0", audioPlan.streams[0].headers["User-Agent"])
+        assertEquals("https://www.bilibili.com/", audioPlan.streams[0].headers["Referer"])
+        assertEquals("session=abc123", audioPlan.streams[0].headers["Cookie"])
+        assertEquals("m4a", YtDlpEngine.resolveFinalExtension(audioPlan.streams, "bestaudio"))
 
-        val httpProxyLimitedOpts = YtDlpEngine.buildDownloadOptionPairs(
-            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
-            threadCount = 0,
-            selectedQualityId = "1080p",
-            downloadSubtitles = false,
-            downloadPlaylist = false,
-            speedLimitKbPerSec = 1500,
-            proxyUrl = "http://127.0.0.1:8080",
-            aria2cAvailable = true
-        )
-        assertTrue(httpProxyLimitedOpts.any { it.first == "--downloader" && it.second == "http:libaria2c.so" })
-        assertTrue(
-            httpProxyLimitedOpts.any {
-                it.first == "--downloader-args" &&
-                    it.second == "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1 --max-overall-download-limit=1500K"
-            }
-        )
-
-        val tmpDir = Files.createTempDirectory("ghost_yt_aria2c_cmd").toFile()
-        try {
-            val capturedCmd = mutableListOf<String>()
-            val context = mockk<android.content.Context>(relaxed = true)
-            val engine = YtDlpEngine(
-                context = context,
-                aria2cAvailabilityProvider = { true },
-                requestExecutor = { req, _, callback ->
-                    capturedCmd.addAll(req.buildCommand())
-                    val outFile = File(tmpDir, "Sample.mp4").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
-                    callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
-                    YtDlpExecResult(out = "", err = "", exitCode = 0)
+        // 2. Dual-stream Bilibili DASH (100026+30280, https+https)
+        val biliDashJson = """
+            {
+              "id": "BV1xx411c7mD",
+              "title": "Bilibili 1080P Test",
+              "format_id": "100026+30280",
+              "requested_formats": [
+                {
+                  "format_id": "100026",
+                  "ext": "m4s",
+                  "protocol": "https",
+                  "url": "https://upos-sz.example.com/video.m4s",
+                  "vcodec": "avc1.640028",
+                  "acodec": "none",
+                  "http_headers": {
+                    "User-Agent": "BiliAgent/2.0",
+                    "Referer": "https://www.bilibili.com/video/BV1xx411c7mD"
+                  }
                 },
-                versionProvider = { "2026.11.25" }
-            )
+                {
+                  "format_id": "30280",
+                  "ext": "m4s",
+                  "protocol": "https",
+                  "url": "https://upos-sz.example.com/audio.m4s",
+                  "vcodec": "none",
+                  "acodec": "mp4a.40.2",
+                  "http_headers": {
+                    "User-Agent": "BiliAgent/2.0",
+                    "Referer": "https://www.bilibili.com/video/BV1xx411c7mD"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedDash = YtDlpEngine.parseFastPathJson(biliDashJson)
+        assertTrue(parsedDash is YtDlpJsonParseResult.Eligible)
+        val dashPlan = (parsedDash as YtDlpJsonParseResult.Eligible).plan
+        assertEquals(2, dashPlan.streams.size)
+        assertEquals("mp4", YtDlpEngine.resolveFinalExtension(dashPlan.streams))
 
-            engine.download(
-                taskId = "aria2c_http_proxy",
-                originalUrl = "https://www.youtube.com/watch?v=u_QS0sjg6YU",
-                stagingDir = tmpDir,
-                speedLimitKbPerSec = 2048,
-                proxyUrl = "https://127.0.0.1:8443"
-            ) {}
+        // Non-MP4 codecs (VP9 + Opus) select mkv
+        val webmDashJson = """
+            {
+              "title": "WebM Video",
+              "requested_formats": [
+                {"ext": "webm", "protocol": "https", "url": "https://cdn.example.com/v.webm", "vcodec": "vp9", "acodec": "none"},
+                {"ext": "webm", "protocol": "https", "url": "https://cdn.example.com/a.webm", "vcodec": "none", "acodec": "opus"}
+              ]
+            }
+        """.trimIndent()
+        val parsedWebm = YtDlpEngine.parseFastPathJson(webmDashJson) as YtDlpJsonParseResult.Eligible
+        assertEquals("mkv", YtDlpEngine.resolveFinalExtension(parsedWebm.plan.streams))
 
-            val dlIdx = capturedCmd.indexOf("--downloader")
-            assertTrue("Expected --downloader in $capturedCmd", dlIdx >= 0 && dlIdx + 1 < capturedCmd.size)
-            assertEquals("http:libaria2c.so", capturedCmd[dlIdx + 1])
+        // 3. Rejections: HLS, fragmented, live, playlist
+        val hlsJson = """{"title": "HLS", "ext": "mp4", "protocol": "m3u8_native", "url": "https://cdn.example.com/index.m3u8"}"""
+        assertTrue(YtDlpEngine.parseFastPathJson(hlsJson) is YtDlpJsonParseResult.Ineligible)
 
-            val argsIdx = capturedCmd.indexOf("--downloader-args")
-            assertTrue("Expected --downloader-args in $capturedCmd", argsIdx >= 0 && argsIdx + 1 < capturedCmd.size)
-            assertEquals(
-                "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1 --max-overall-download-limit=2048K",
-                capturedCmd[argsIdx + 1]
-            )
-        } finally {
-            tmpDir.deleteRecursively()
+        val fragmentedJson = """
+            {
+              "title": "Fragmented",
+              "ext": "mp4",
+              "protocol": "https",
+              "url": "https://cdn.example.com/base",
+              "fragments": [{"path": "seg1.m4s"}]
+            }
+        """.trimIndent()
+        assertTrue(YtDlpEngine.parseFastPathJson(fragmentedJson) is YtDlpJsonParseResult.Ineligible)
+
+        val liveJson = """{"title": "Live", "is_live": true, "ext": "mp4", "protocol": "https", "url": "https://cdn.example.com/live.mp4"}"""
+        assertTrue(YtDlpEngine.parseFastPathJson(liveJson) is YtDlpJsonParseResult.Ineligible)
+
+        val playlistJson = """
+            {
+              "title": "Playlist",
+              "entries": [{"id": "1", "url": "https://cdn.example.com/1.mp4"}]
+            }
+        """.trimIndent()
+        assertTrue(YtDlpEngine.parseFastPathJson(playlistJson) is YtDlpJsonParseResult.Ineligible)
+    }
+
+    @Test
+    fun `yt-dlp fast-path forwards headers into SegmentedDownloadEngine, aggregates monotonic progress, remuxes, and cleans temp files`() = runTest {
+        val videoPayload = ByteArray(1024 * 1024) { ((it * 13) and 0xFF).toByte() }
+        val audioPayload = ByteArray(256 * 1024) { ((it * 29) and 0xFF).toByte() }
+        val capturedHeaders = CopyOnWriteArrayList<Triple<String, String?, String?>>()
+        val capturedCookies = CopyOnWriteArrayList<String?>()
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val payload = when (request.path) {
+                    "/video.m4s" -> videoPayload
+                    "/audio.m4s" -> audioPayload
+                    else -> return MockResponse().setResponseCode(404)
+                }
+                capturedHeaders.add(
+                    Triple(
+                        request.path.orEmpty(),
+                        request.getHeader("Referer"),
+                        request.getHeader("User-Agent")
+                    )
+                )
+                capturedCookies.add(request.getHeader("Cookie"))
+
+                val rangeHeader = request.getHeader("Range")
+                if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                    val parts = rangeHeader.removePrefix("bytes=").split("-")
+                    val start = parts[0].toInt()
+                    val end = parts[1].toInt().coerceAtMost(payload.lastIndex)
+                    val slice = payload.copyOfRange(start, end + 1)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                        .setBody(Buffer().write(slice))
+                }
+                return MockResponse().setResponseCode(200).setBody(Buffer().write(payload))
+            }
         }
-    }
+        server.start()
 
-    @Test
-    fun `yt-dlp skips aria2c automatically for SOCKS proxy or when aria2c is unavailable`() {
-        val socks5Opts = YtDlpEngine.buildDownloadOptionPairs(
-            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
-            threadCount = 4,
-            selectedQualityId = "best",
-            downloadSubtitles = false,
-            downloadPlaylist = false,
-            speedLimitKbPerSec = 1024,
-            proxyUrl = "socks5://127.0.0.1:1080",
-            aria2cAvailable = true
-        )
-        assertFalse(socks5Opts.any { it.first == "--downloader" })
-        assertFalse(socks5Opts.any { it.first == "--downloader-args" })
-        assertTrue(socks5Opts.any { it.first == "--proxy" && it.second == "socks5://127.0.0.1:1080" })
-
-        val socksUpperOpts = YtDlpEngine.buildDownloadOptionPairs(
-            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
-            threadCount = 4,
-            selectedQualityId = "best",
-            downloadSubtitles = false,
-            downloadPlaylist = false,
-            speedLimitKbPerSec = 0,
-            proxyUrl = "SOCKS5h://127.0.0.1:1080",
-            aria2cAvailable = true
-        )
-        assertFalse(socksUpperOpts.any { it.first == "--downloader" })
-        assertFalse(socksUpperOpts.any { it.first == "--downloader-args" })
-
-        val unavailableOpts = YtDlpEngine.buildDownloadOptionPairs(
-            outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
-            threadCount = 4,
-            selectedQualityId = "best",
-            downloadSubtitles = false,
-            downloadPlaylist = false,
-            speedLimitKbPerSec = 0,
-            proxyUrl = null,
-            aria2cAvailable = false
-        )
-        assertFalse(unavailableOpts.any { it.first == "--downloader" })
-        assertFalse(unavailableOpts.any { it.first == "--downloader-args" })
-    }
-
-    @Test
-    fun `aria2c progress lines parse downloaded total percent and speed accurately`() = runTest {
-        val sampleLine = "[#703e28 23MiB/128MiB(18%) CN:8 DL:5.2MiB ETA:19s]"
-        val parsed = YtDlpEngine.parseYtDlpProgressLine(sampleLine)
-        assertNotNull(parsed)
-        assertEquals((23.0 * 1024.0 * 1024.0).toLong(), parsed!!.downloadedBytes)
-        assertEquals((128.0 * 1024.0 * 1024.0).toLong(), parsed.totalBytes)
-        assertEquals(18f, parsed.percent, 0.01f)
-        assertEquals((5.2 * 1024.0 * 1024.0).toLong(), parsed.speedBytesPerSec)
-
-        val gibLine = "[#abc123 1.5GiB/2.0GiB(75%) CN:8 DL:12.4MiB]"
-        val parsedGib = YtDlpEngine.parseYtDlpProgressLine(gibLine)
-        assertNotNull(parsedGib)
-        assertEquals((1.5 * 1024.0 * 1024.0 * 1024.0).toLong(), parsedGib!!.downloadedBytes)
-        assertEquals((2.0 * 1024.0 * 1024.0 * 1024.0).toLong(), parsedGib.totalBytes)
-        assertEquals(75f, parsedGib.percent, 0.01f)
-        assertEquals((12.4 * 1024.0 * 1024.0).toLong(), parsedGib.speedBytesPerSec)
-
-        val zeroSpeedLine = "[#1a2b3c 512KiB/1024KiB(50%) CN:1 DL:0B]"
-        val parsedZeroSpeed = YtDlpEngine.parseYtDlpProgressLine(zeroSpeedLine)
-        assertNotNull(parsedZeroSpeed)
-        assertEquals(512L * 1024L, parsedZeroSpeed!!.downloadedBytes)
-        assertEquals(1024L * 1024L, parsedZeroSpeed.totalBytes)
-        assertEquals(50f, parsedZeroSpeed.percent, 0.01f)
-        assertEquals(0L, parsedZeroSpeed.speedBytesPerSec)
-
-        // Verify live download emission + onDownloadStarted callback when aria2c emits status lines with progress=0f
-        val tmpDir = Files.createTempDirectory("ghost_yt_aria2c_progress").toFile()
+        val tmpDir = Files.createTempDirectory("ghost_yt_fastpath_2stream").toFile()
         try {
-            val context = mockk<android.content.Context>(relaxed = true)
-            var downloadStarted = false
+            val jsonOut = """
+                {
+                  "id": "BV1fastpath",
+                  "title": "Fast: Path/Test",
+                  "cookies": "SESSDATA=ghost123",
+                  "requested_formats": [
+                    {
+                      "format_id": "100026",
+                      "ext": "m4s",
+                      "protocol": "https",
+                      "url": "${server.url("/video.m4s")}",
+                      "vcodec": "avc1.640028",
+                      "acodec": "none",
+                      "http_headers": {
+                        "Referer": "https://www.bilibili.com/video/BV1fastpath",
+                        "User-Agent": "FastPathUA/1.0"
+                      }
+                    },
+                    {
+                      "format_id": "30280",
+                      "ext": "m4s",
+                      "protocol": "https",
+                      "url": "${server.url("/audio.m4s")}",
+                      "vcodec": "none",
+                      "acodec": "mp4a.40.2",
+                      "http_headers": {
+                        "Referer": "https://www.bilibili.com/video/BV1fastpath",
+                        "User-Agent": "FastPathUA/1.0"
+                      }
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val executedCmds = mutableListOf<List<String>>()
+            val remuxInvocations = mutableListOf<List<String>>()
+            val discoveredTitles = mutableListOf<String>()
             val snapshots = mutableListOf<DownloadProgressSnapshot>()
+            var started = false
+
+            val context = mockk<android.content.Context>(relaxed = true)
+            val segEngine = SegmentedDownloadEngine(OkHttpClient(), backoffDelayFn = {})
             val engine = YtDlpEngine(
                 context = context,
-                aria2cAvailabilityProvider = { true },
-                requestExecutor = { _, _, callback ->
-                    val outFile = File(tmpDir, "Sample.mp4").apply { writeBytes(ByteArray(1024)) }
-                    callback(0f, -1L, sampleLine)
-                    callback(100f, 0L, "[Merger] Merging formats into \"${outFile.absolutePath}\"")
-                    YtDlpExecResult(out = "", err = "", exitCode = 0)
+                segmentedEngine = segEngine,
+                requestExecutor = { req, _, _ ->
+                    val cmd = req.buildCommand()
+                    executedCmds.add(cmd)
+                    YtDlpExecResult(out = jsonOut, err = "", exitCode = 0)
+                },
+                ffmpegRemuxer = { args ->
+                    remuxInvocations.add(args)
+                    val outPath = args.last()
+                    val vBytes = File(args[args.indexOf("-i") + 1]).readBytes()
+                    val aBytes = File(args[args.lastIndexOf("-i") + 1]).readBytes()
+                    File(outPath).writeBytes(vBytes + aBytes)
+                    YtDlpRemuxResult(success = true)
                 },
                 versionProvider = { "2026.11.25" }
             )
 
-            engine.download(
-                taskId = "aria2c_prog_task",
-                originalUrl = "https://www.youtube.com/watch?v=u_QS0sjg6YU",
+            val result = engine.download(
+                taskId = "fast_2stream",
+                originalUrl = "https://www.bilibili.com/video/BV1fastpath",
                 stagingDir = tmpDir,
-                onDownloadStarted = { downloadStarted = true }
+                threadCount = 0, // Auto -> defaults to 8 in fast path
+                selectedQualityId = "1080p",
+                onTitleDiscovered = { discoveredTitles.add(it) },
+                onDownloadStarted = { started = true }
             ) { snap ->
                 synchronized(snapshots) { snapshots.add(snap) }
             }
 
-            assertTrue(downloadStarted)
-            assertTrue(
-                snapshots.any {
-                    it.downloadedBytes == (23.0 * 1024.0 * 1024.0).toLong() &&
-                        it.totalBytes == (128.0 * 1024.0 * 1024.0).toLong() &&
-                        it.speedBytesPerSec == (5.2 * 1024.0 * 1024.0).toLong()
+            // Only --dump-single-json ran; no native fallback and no --downloader
+            assertEquals(1, executedCmds.size)
+            val jsonCmd = executedCmds[0]
+            assertTrue(jsonCmd.contains("--dump-single-json"))
+            assertTrue(jsonCmd.contains("--no-warnings"))
+            assertTrue(jsonCmd.contains("--ignore-config"))
+            assertFalse(jsonCmd.contains("--downloader"))
+
+            assertTrue(started)
+            assertEquals(listOf("Fast_ Path_Test.mp4"), discoveredTitles)
+            assertTrue(capturedHeaders.any { it.first == "/video.m4s" && it.second == "https://www.bilibili.com/video/BV1fastpath" && it.third == "FastPathUA/1.0" })
+            assertTrue(capturedHeaders.any { it.first == "/audio.m4s" && it.second == "https://www.bilibili.com/video/BV1fastpath" && it.third == "FastPathUA/1.0" })
+            assertTrue(capturedCookies.all { it == "SESSDATA=ghost123" })
+
+            // Remuxer called with -y -i <video> -i <audio> -c copy <output.mp4>
+            assertEquals(1, remuxInvocations.size)
+            val remuxArgs = remuxInvocations[0]
+            assertEquals("-y", remuxArgs[0])
+            assertEquals("-c", remuxArgs[5])
+            assertEquals("copy", remuxArgs[6])
+            assertTrue(remuxArgs.last().endsWith("Fast_ Path_Test.mp4"))
+
+            // Monotonic progress across 2 streams
+            assertTrue(snapshots.size >= 2)
+            var prevDownloaded = -1L
+            var prevRatio = -1.0
+            for (snap in snapshots) {
+                assertTrue("downloadedBytes went backwards: $prevDownloaded -> ${snap.downloadedBytes}", snap.downloadedBytes >= prevDownloaded)
+                if (snap.totalBytes > 0L) {
+                    val ratio = snap.downloadedBytes.toDouble() / snap.totalBytes.toDouble()
+                    assertTrue("progress ratio went backwards: $prevRatio -> $ratio", ratio + 1e-9 >= prevRatio)
+                    prevRatio = ratio
                 }
+                prevDownloaded = snap.downloadedBytes
+            }
+            val expectedTotal = (videoPayload.size + audioPayload.size).toLong()
+            assertEquals(expectedTotal, snapshots.last().downloadedBytes)
+            assertEquals(expectedTotal, snapshots.last().totalBytes)
+
+            // Temp stream_* files deleted; final file present
+            assertEquals("Fast_ Path_Test.mp4", result.primaryFile.name)
+            assertArrayEquals(videoPayload + audioPayload, result.primaryFile.readBytes())
+            assertFalse(File(tmpDir, "stream_0.m4s").exists())
+            assertFalse(File(tmpDir, "stream_1.m4s").exists())
+        } finally {
+            tmpDir.deleteRecursively()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `yt-dlp fast-path falls back cleanly to native yt-dlp on ineligible formats or segmented failure without throwing`() = runTest {
+        val tmpDir = Files.createTempDirectory("ghost_yt_fallback_test").toFile()
+        try {
+            val context = mockk<android.content.Context>(relaxed = true)
+            val segEngine = SegmentedDownloadEngine(OkHttpClient(), backoffDelayFn = {})
+
+            // 1. Ineligible HLS JSON -> falls back to native yt-dlp
+            val hlsLogs = mutableListOf<String>()
+            val hlsExecCmds = mutableListOf<List<String>>()
+            val hlsEngine = YtDlpEngine(
+                context = context,
+                segmentedEngine = segEngine,
+                logger = { _, msg -> synchronized(hlsLogs) { hlsLogs.add(msg) } },
+                requestExecutor = { req, _, callback ->
+                    val cmd = req.buildCommand()
+                    hlsExecCmds.add(cmd)
+                    if (cmd.contains("--dump-single-json")) {
+                        YtDlpExecResult(
+                            out = """{"title":"HLS Clip","ext":"mp4","protocol":"m3u8_native","url":"https://cdn.example.com/live.m3u8"}""",
+                            err = "",
+                            exitCode = 0
+                        )
+                    } else {
+                        val outIdx = cmd.indexOf("-o")
+                        val stage = File(cmd[outIdx + 1]).parentFile!!
+                        val outFile = File(stage, "HLS Clip.mp4").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+                        callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
+                        YtDlpExecResult(out = "", err = "", exitCode = 0)
+                    }
+                },
+                versionProvider = { "2026.11.25" }
             )
+
+            val hlsFallbackRes = hlsEngine.download(
+                taskId = "fallback_hls",
+                originalUrl = "https://www.youtube.com/watch?v=hls123",
+                stagingDir = File(tmpDir, "hls")
+            ) {}
+            assertEquals(2, hlsExecCmds.size)
+            assertTrue(hlsExecCmds[0].contains("--dump-single-json"))
+            assertFalse(hlsExecCmds[1].contains("--dump-single-json"))
+            assertEquals("HLS Clip.mp4", hlsFallbackRes.primaryFile.name)
+            assertTrue(hlsLogs.any { it.contains("WARNING:") && it.contains("falling back to native yt-dlp") })
+
+            // 2. SegmentedDownloadEngine failure (HTTP 403 on chunk download) -> cleans temp files & falls back to native yt-dlp
+            val failServer = MockWebServer()
+            failServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return if (request.getHeader("Range") == "bytes=0-0") {
+                        MockResponse()
+                            .setResponseCode(206)
+                            .addHeader("Content-Range", "bytes 0-0/65536")
+                            .setBody(Buffer().writeByte(1))
+                    } else {
+                        MockResponse().setResponseCode(403)
+                    }
+                }
+            }
+            failServer.start()
+            try {
+                val segFailLogs = mutableListOf<String>()
+                val segFailCmds = mutableListOf<List<String>>()
+                val segFailStage = File(tmpDir, "seg_fail")
+                val segFailEngine = YtDlpEngine(
+                    context = context,
+                    segmentedEngine = segEngine,
+                    logger = { _, msg -> synchronized(segFailLogs) { segFailLogs.add(msg) } },
+                    requestExecutor = { req, _, callback ->
+                        val cmd = req.buildCommand()
+                        segFailCmds.add(cmd)
+                        if (cmd.contains("--dump-single-json")) {
+                            YtDlpExecResult(
+                                out = """{"title":"Fail Clip","ext":"mp4","protocol":"https","url":"${failServer.url("/video.mp4")}"}""",
+                                err = "",
+                                exitCode = 0
+                            )
+                        } else {
+                            assertFalse(
+                                "Expected partial stream_0 temp file cleaned before fallback",
+                                File(segFailStage, "stream_0.mp4").exists()
+                            )
+                            val outFile = File(segFailStage, "Fail Clip.mp4").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+                            callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
+                            YtDlpExecResult(out = "", err = "", exitCode = 0)
+                        }
+                    },
+                    versionProvider = { "2026.11.25" }
+                )
+
+                val segFallbackRes = segFailEngine.download(
+                    taskId = "fallback_seg",
+                    originalUrl = "https://www.bilibili.com/video/BV1fail",
+                    stagingDir = segFailStage
+                ) {}
+                assertEquals(2, segFailCmds.size)
+                assertEquals("Fail Clip.mp4", segFallbackRes.primaryFile.name)
+                assertFalse(File(segFailStage, "stream_0.mp4").exists())
+                assertTrue(segFailLogs.any { it.contains("WARNING:") && it.contains("falling back to native yt-dlp") })
+            } finally {
+                failServer.shutdown()
+            }
         } finally {
             tmpDir.deleteRecursively()
         }

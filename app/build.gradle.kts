@@ -105,7 +105,6 @@ dependencies {
     implementation(libs.youtubedl.android.library)
     implementation(libs.youtubedl.android.common)
     implementation(libs.youtubedl.android.ffmpeg)
-    implementation(libs.youtubedl.android.aria2c)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

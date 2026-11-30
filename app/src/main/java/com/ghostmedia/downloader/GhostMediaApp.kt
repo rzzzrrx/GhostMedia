@@ -15,7 +15,6 @@ import com.ghostmedia.downloader.engine.protocol.FtpDownloadEngine
 import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
 import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
-import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.CoroutineScope
@@ -47,9 +46,6 @@ class GhostMediaApp : Application() {
     private val ytDlpInitMutex = Mutex()
     @Volatile
     private var ytDlpInitialized = false
-    @Volatile
-    var isAria2cAvailable: Boolean = false
-        private set
 
     @Volatile
     private var cachedUserAgent: String = AppSettings.DEFAULT_USER_AGENT
@@ -62,18 +58,12 @@ class GhostMediaApp : Application() {
             withContext(Dispatchers.IO) {
                 YoutubeDL.getInstance().init(this@GhostMediaApp)
                 FFmpeg.getInstance().init(this@GhostMediaApp)
-                isAria2cAvailable = runCatching {
-                    Aria2c.getInstance().init(this@GhostMediaApp)
-                    true
-                }.onFailure { t ->
-                    Log.w(YtDlpEngine.LOG_TAG, "Aria2c init failed; degrading gracefully to native yt-dlp", t)
-                }.getOrDefault(false)
             }
             ytDlpInitialized = true
             val ver = runCatching { YoutubeDL.getInstance().version(this@GhostMediaApp) }.getOrNull()
             Log.d(
                 YtDlpEngine.LOG_TAG,
-                "Initialized YoutubeDL + FFmpeg (version=${ver ?: "bundled"}, aria2c=$isAria2cAvailable)"
+                "Initialized YoutubeDL + FFmpeg (version=${ver ?: "bundled"})"
             )
         }
     }
@@ -109,7 +99,8 @@ class GhostMediaApp : Application() {
         val ytDlpEngine = YtDlpEngine(
             context = this,
             readyInitializer = ::ensureYtDlpReady,
-            aria2cAvailabilityProvider = { isAria2cAvailable }
+            httpClient = httpClient,
+            segmentedEngine = segmentedEngine
         )
 
         orchestrator = DownloadOrchestrator(
