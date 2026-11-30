@@ -29,6 +29,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.IOException
 import java.net.URI
 import java.net.URLDecoder
@@ -72,22 +73,7 @@ class LinkResolver(
             SourceType.FTP -> listOf(resolveFtp(trimmed, proxyConfig))
             SourceType.HLS -> listOf(resolveHls(trimmed, customHeaders, userAgent, activeClient))
             SourceType.DASH -> listOf(resolveDash(trimmed, customHeaders, userAgent, activeClient))
-            SourceType.YTDLP -> {
-                val normalized = YtDlpEngine.normalizeYouTubeUrl(trimmed)
-                listOf(
-                    ResolvedMedia(
-                        originalUrl = normalized,
-                        directUrl = normalized,
-                        fileName = YtDlpEngine.placeholderTitleForUrl(normalized),
-                        totalBytes = -1L,
-                        supportsRange = true,
-                        mimeType = "video/mp4",
-                        headers = emptyMap(),
-                        sourceType = SourceType.YTDLP,
-                        availableQualities = YtDlpEngine.defaultQualityPresets()
-                    )
-                )
-            }
+            SourceType.YTDLP -> listOf(buildYtDlpResolvedMedia(trimmed))
             SourceType.DIRECT -> listOf(resolveDirect(trimmed, customHeaders, userAgent, activeClient))
         }
     }
@@ -513,11 +499,13 @@ class LinkResolver(
         var contentDisposition: String? = null
         var contentType: String? = null
         var finalUrl = url
+        var redirectedYtDlp: ResolvedMedia? = null
 
         runCatching {
             activeClient.newCall(headReq).execute().use { resp ->
                 finalUrl = resp.request.url.toString()
-                if (resp.isSuccessful) {
+                redirectedYtDlp = checkYtDlpRedirect(resp)
+                if (redirectedYtDlp == null && resp.isSuccessful) {
                     contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                     acceptRanges = resp.header("Accept-Ranges")?.equals("bytes", ignoreCase = true) == true
                     contentDisposition = resp.header("Content-Disposition")
@@ -525,6 +513,7 @@ class LinkResolver(
                 }
             }
         }
+        redirectedYtDlp?.let { return it }
 
         // Many CDNs ignore HEAD or omit Accept-Ranges on HEAD; confirm with a 1-byte Range GET
         if (!acceptRanges || contentLength <= 0L) {
@@ -536,6 +525,7 @@ class LinkResolver(
 
             activeClient.newCall(probeReq).execute().use { resp ->
                 finalUrl = resp.request.url.toString()
+                checkYtDlpRedirect(resp)?.let { return it }
                 if (!resp.isSuccessful && resp.code != 206) {
                     val retryAfterMs = SegmentedDownloadEngine.parseRetryAfterMs(resp.header("Retry-After"))
                     throw ChunkHttpException(
@@ -563,6 +553,10 @@ class LinkResolver(
             }
         }
 
+        if (isYtDlpUrl(finalUrl)) {
+            return buildYtDlpResolvedMedia(finalUrl)
+        }
+
         val fileName = extractFileName(contentDisposition, finalUrl, contentType)
         return ResolvedMedia(
             originalUrl = url,
@@ -573,6 +567,34 @@ class LinkResolver(
             mimeType = contentType ?: guessMimeFromFileName(fileName),
             headers = baseHeaders,
             sourceType = SourceType.DIRECT
+        )
+    }
+
+    private fun checkYtDlpRedirect(resp: Response): ResolvedMedia? {
+        val requestUrl = resp.request.url.toString()
+        if (isYtDlpUrl(requestUrl)) {
+            return buildYtDlpResolvedMedia(requestUrl)
+        }
+        val locationHeader = resp.header("Location") ?: return null
+        val resolvedLocation = runCatching { resp.request.url.resolve(locationHeader)?.toString() }.getOrNull()
+        if (!resolvedLocation.isNullOrBlank() && isYtDlpUrl(resolvedLocation)) {
+            return buildYtDlpResolvedMedia(resolvedLocation)
+        }
+        return null
+    }
+
+    private fun buildYtDlpResolvedMedia(rawUrl: String): ResolvedMedia {
+        val normalized = YtDlpEngine.normalizeYouTubeUrl(rawUrl)
+        return ResolvedMedia(
+            originalUrl = normalized,
+            directUrl = normalized,
+            fileName = YtDlpEngine.placeholderTitleForUrl(normalized),
+            totalBytes = -1L,
+            supportsRange = true,
+            mimeType = "video/mp4",
+            headers = emptyMap(),
+            sourceType = SourceType.YTDLP,
+            availableQualities = YtDlpEngine.defaultQualityPresets()
         )
     }
 
@@ -588,26 +610,55 @@ class LinkResolver(
         private val CONTENT_DISP_PLAIN =
             Regex("""filename\s*=\s*"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
 
+        private val YTDLP_HOSTS = setOf(
+            "youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+            "bilibili.com",
+            "bilibili.tv",
+            "b23.tv",
+            "bili2233.cn"
+        )
+
+        private val BILIBILI_HOSTS = setOf(
+            "bilibili.com",
+            "bilibili.tv",
+            "b23.tv",
+            "bili2233.cn"
+        )
+
         data class ParsedMegaLink(val fileId: String, val key: String)
 
-        fun isYtDlpUrl(url: String): Boolean {
+        internal fun extractNormalizedHost(url: String): String? {
             val trimmed = url.trim()
-            if (trimmed.isBlank()) return false
-            val host = runCatching { URI(trimmed).host?.lowercase()?.removePrefix("www.") }.getOrNull()
-            if (!host.isNullOrBlank()) {
-                return host == "youtube.com" ||
-                    host.endsWith(".youtube.com") ||
-                    host == "youtu.be" ||
-                    host == "youtube-nocookie.com" ||
-                    host == "bilibili.com" ||
-                    host.endsWith(".bilibili.com") ||
-                    host == "b23.tv"
+            if (trimmed.isBlank()) return null
+            val candidate = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+            val uriHost = runCatching { URI(candidate).host }.getOrNull()
+            if (!uriHost.isNullOrBlank()) {
+                return uriHost.lowercase().removePrefix("www.")
             }
-            val lower = trimmed.lowercase()
-            return lower.contains("youtube.com/") ||
-                lower.contains("youtu.be/") ||
-                lower.contains("bilibili.com/") ||
-                lower.contains("b23.tv/")
+            val afterScheme = candidate.substringAfter("://", "")
+            val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+            val hostPart = authority.substringAfterLast('@').substringBefore(':')
+            return hostPart.lowercase().removePrefix("www.").takeIf { it.isNotBlank() && !it.contains(' ') }
+        }
+
+        fun isBilibiliUrl(url: String): Boolean {
+            val host = extractNormalizedHost(url) ?: return false
+            return BILIBILI_HOSTS.any { domain -> host == domain || host.endsWith(".$domain") }
+        }
+
+        fun isYtDlpUrl(url: String): Boolean {
+            val host = extractNormalizedHost(url)
+            if (!host.isNullOrBlank()) {
+                return YTDLP_HOSTS.any { domain -> host == domain || host.endsWith(".$domain") }
+            }
+            val lower = url.trim().lowercase()
+            return YTDLP_HOSTS.any { domain ->
+                lower.contains("://$domain") ||
+                    lower.contains(".$domain") ||
+                    lower.startsWith("$domain/")
+            }
         }
 
         fun parseMegaUrl(url: String): ParsedMegaLink? {

@@ -19,8 +19,13 @@ data class ClipboardDetectionResult(
 }
 
 object BatchUrlParser {
-    private val URL_REGEX = Regex("""(?:https?|ftp)://[^\s<>"'`]+""", RegexOption.IGNORE_CASE)
-    private val TRAILING_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', '>', '"', '\'')
+    private val URL_REGEX = Regex("""(?:https?|ftp)://[^\s<>"'`【】「」『』《》]+""", RegexOption.IGNORE_CASE)
+    private val TRAILING_PUNCTUATION = setOf(
+        '.', ',', ';', ':', '!', '?', '>', '"', '\'',
+        '。', '，', '；', '：', '！', '？', '、', '”', '’', '》', '」', '』', '】'
+    )
+    private val SHARE_TEXT_DELIMITERS = setOf('【', '】', '「', '」', '『', '』', '《', '》', '，', '。', '！', '？')
+    private val BILIBILI_DOMAINS = setOf("bilibili.com", "bilibili.tv", "b23.tv", "bili2233.cn")
 
     fun parseUrls(rawText: String): List<String> {
         if (rawText.isBlank()) return emptyList()
@@ -32,6 +37,25 @@ object BatchUrlParser {
             }
         }
         return seen.toList()
+    }
+
+    fun extractPrimaryUrl(rawText: String): String? = parseUrls(rawText).firstOrNull()
+
+    fun extractShareUrlOrKeep(rawInput: String): String {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return rawInput
+        val hasShareNoise = rawInput.any { it.isWhitespace() } ||
+            !(trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("ftp://", ignoreCase = true)) ||
+            trimmed.any { it in SHARE_TEXT_DELIMITERS }
+        if (!hasShareNoise) return rawInput
+        return extractPrimaryUrl(rawInput) ?: rawInput
+    }
+
+    fun isBilibiliUrl(url: String): Boolean {
+        val host = LinkResolver.extractNormalizedHost(url) ?: return false
+        return BILIBILI_DOMAINS.any { domain -> host == domain || host.endsWith(".$domain") }
     }
 
     fun parseBatchItems(rawText: String): List<BatchUrlItem> {
@@ -51,14 +75,14 @@ object BatchUrlParser {
     }
 
     fun detectSourceType(url: String): SourceType {
-        val trimmed = url.trim()
+        val trimmed = extractShareUrlOrKeep(url).trim()
         val pathOnly = trimmed.substringBefore('?').substringBefore('#').lowercase()
         return when {
             trimmed.startsWith("ftp://", ignoreCase = true) -> SourceType.FTP
             trimmed.contains("mega.nz/", ignoreCase = true) ||
                 trimmed.contains("mega.co.nz/", ignoreCase = true) -> SourceType.MEGA
             trimmed.contains("gofile.io/", ignoreCase = true) -> SourceType.GOFILE
-            LinkResolver.isYtDlpUrl(trimmed) -> SourceType.YTDLP
+            isBilibiliUrl(trimmed) || LinkResolver.isYtDlpUrl(trimmed) -> SourceType.YTDLP
             pathOnly.endsWith(".m3u8") -> SourceType.HLS
             pathOnly.endsWith(".mpd") -> SourceType.DASH
             else -> SourceType.DIRECT
@@ -72,6 +96,7 @@ object BatchUrlParser {
             val shouldTrim = when (last) {
                 ')' -> s.count { it == ')' } > s.count { it == '(' }
                 ']' -> s.count { it == ']' } > s.count { it == '[' }
+                '）' -> s.count { it == '）' } > s.count { it == '（' }
                 in TRAILING_PUNCTUATION -> true
                 else -> false
             }

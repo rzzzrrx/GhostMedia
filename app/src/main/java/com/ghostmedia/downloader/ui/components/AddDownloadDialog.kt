@@ -45,11 +45,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ProxyType
+import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.data.model.TaskProxyMode
 import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.ui.AddDialogState
+import com.ghostmedia.downloader.util.BatchUrlParser
 import com.ghostmedia.downloader.util.MediaStoreHelper
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -201,11 +203,14 @@ fun AddDownloadDialog(
                         }
                     }
                 } else {
-                    val isVideoSite = LinkResolver.isYtDlpUrl(state.url)
+                    val isVideoSite = LinkResolver.isYtDlpUrl(state.url) ||
+                        state.resolvedItems.firstOrNull()?.sourceType == SourceType.YTDLP
 
                     OutlinedTextField(
                         value = state.url,
-                        onValueChange = onUrlChange,
+                        onValueChange = { rawInput ->
+                            onUrlChange(BatchUrlParser.extractShareUrlOrKeep(rawInput))
+                        },
                         label = { Text("URL (Direct, Mega, GoFile, HLS/DASH, FTP, YT/Bilibili)") },
                         singleLine = false,
                         maxLines = 3,
@@ -487,7 +492,10 @@ fun AddDownloadDialog(
                     }
                 }
 
-                val isYtDlpInput = !state.isBatchMode && LinkResolver.isYtDlpUrl(state.url)
+                val isYtDlpInput = !state.isBatchMode && (
+                    LinkResolver.isYtDlpUrl(state.url) ||
+                        state.resolvedItems.firstOrNull()?.sourceType == SourceType.YTDLP
+                    )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),

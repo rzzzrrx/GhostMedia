@@ -502,7 +502,7 @@ class YtDlpEngine(
         fun placeholderTitleForUrl(rawUrl: String): String {
             val host = runCatching { URI(rawUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
             return when {
-                host.contains("bilibili") || host.contains("b23.tv") -> "Bilibili Video"
+                host.contains("bilibili") || host.contains("b23.tv") || host.contains("bili2233.cn") -> "Bilibili Video"
                 host.contains("youtube") || host.contains("youtu.be") -> "YouTube Video"
                 else -> "Video Download"
             }

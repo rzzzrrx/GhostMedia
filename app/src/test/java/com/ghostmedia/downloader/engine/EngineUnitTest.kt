@@ -1,5 +1,10 @@
 package com.ghostmedia.downloader.engine
 
+import android.content.ContentResolver
+import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.ghostmedia.downloader.data.db.AppDatabase
 import com.ghostmedia.downloader.data.db.DownloadDao
 import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.AudioConversionRequest
@@ -39,16 +44,24 @@ import com.ghostmedia.downloader.engine.resolver.toHex
 import com.ghostmedia.downloader.util.BatchUrlParser
 import com.ghostmedia.downloader.util.ClipboardLinkDetector
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
+import io.mockk.verify
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import okhttp3.Headers
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.TlsVersion
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -2089,6 +2102,236 @@ class EngineUnitTest {
             assertFalse(orphanDir.exists())
             assertFalse(completedDir.exists())
         } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `bilibili detection covers all bilibili domains and extracts urls from pasted share text`() = runTest {
+        val bilibiliUrls = listOf(
+            "https://www.bilibili.com/video/BV1v7yGzsEVi",
+            "https://www.bilibili.com/video/BV1v7yGzsEVi?p=2&share_source=copy_web",
+            "https://m.bilibili.com/video/BV1v7yGzsEVi",
+            "https://bilibili.com/video/BV1v7yGzsEVi",
+            "https://www.bilibili.tv/en/video/2048912345",
+            "https://bilibili.tv/video/2048912345",
+            "https://b23.tv/BV1v7yGzsEVi",
+            "https://bili2233.cn/abc123"
+        )
+
+        val resolver = LinkResolver(OkHttpClient())
+        for (url in bilibiliUrls) {
+            assertTrue("Expected LinkResolver.isYtDlpUrl true for $url", LinkResolver.isYtDlpUrl(url))
+            assertTrue("Expected BatchUrlParser.isBilibiliUrl true for $url", BatchUrlParser.isBilibiliUrl(url))
+            assertEquals("Expected SourceType.YTDLP in BatchUrlParser for $url", SourceType.YTDLP, BatchUrlParser.detectSourceType(url))
+            assertEquals("Expected SourceType.YTDLP in LinkResolver for $url", SourceType.YTDLP, resolver.detectSourceType(url))
+            assertTrue("Expected clipboard detector match for $url", ClipboardLinkDetector.isLikelyDownloadLink(url))
+
+            val resolved = resolver.resolve(url)
+            assertEquals(1, resolved.size)
+            assertEquals(SourceType.YTDLP, resolved.first().sourceType)
+            assertEquals("Bilibili Video", resolved.first().fileName)
+            assertFalse(resolved.first().fileName.endsWith(".bin"))
+        }
+
+        // Negative checks: non-Bilibili domains must not match
+        assertFalse(LinkResolver.isYtDlpUrl("https://evil-bilibili.com/video.mp4"))
+        assertFalse(LinkResolver.isYtDlpUrl("https://google.com/?q=bilibili.com"))
+        assertEquals(SourceType.DIRECT, resolver.detectSourceType("https://evil-bilibili.com/video.mp4"))
+
+        // Pasted share text with title + embedded link (with CJK brackets & punctuation)
+        val shareTexts = listOf(
+            "【4K60FPS】Awesome Bilibili Video https://www.bilibili.com/video/BV1v7yGzsEVi?share_source=copy_web" to
+                "https://www.bilibili.com/video/BV1v7yGzsEVi?share_source=copy_web",
+            "【标题】https://b23.tv/BV1v7yGzsEVi【哔哩哔哩】" to
+                "https://b23.tv/BV1v7yGzsEVi",
+            "Check this out：https://m.bilibili.com/video/BV1v7yGzsEVi！" to
+                "https://m.bilibili.com/video/BV1v7yGzsEVi",
+            "Watch on bilibili.tv https://www.bilibili.tv/en/video/2048912345" to
+                "https://www.bilibili.tv/en/video/2048912345",
+            "Short share https://bili2233.cn/xyz987." to
+                "https://bili2233.cn/xyz987"
+        )
+
+        for ((shareText, expectedUrl) in shareTexts) {
+            assertEquals(expectedUrl, BatchUrlParser.extractPrimaryUrl(shareText))
+            assertEquals(expectedUrl, BatchUrlParser.extractShareUrlOrKeep(shareText))
+            val clipResult = ClipboardLinkDetector.classifyClipboardText(shareText, null)
+            assertNotNull("Expected clipboard detection for: $shareText", clipResult)
+            assertEquals(expectedUrl, clipResult!!.primaryUrl)
+            assertEquals(SourceType.YTDLP, BatchUrlParser.detectSourceType(shareText))
+        }
+    }
+
+    @Test
+    fun `link resolver re-classifies generic short url redirecting to bilibili or youtube as YTDLP instead of bin`() = runTest {
+        val resolver = LinkResolver(OkHttpClient())
+
+        // 1. Followed redirect whose final request URL lands on bilibili.com HTML page
+        val followedRedirectClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val redirectedReq = chain.request().newBuilder()
+                    .url("https://www.bilibili.com/video/BV1v7yGzsEVi")
+                    .build()
+                Response.Builder()
+                    .request(redirectedReq)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "text/html; charset=utf-8")
+                    .body("<html><body>Bilibili page</body></html>".toResponseBody("text/html".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val resolvedFromFollowed = resolver.resolve(
+            url = "https://short.example.com/abc",
+            httpClientOverride = followedRedirectClient
+        )
+        assertEquals(1, resolvedFromFollowed.size)
+        assertEquals(SourceType.YTDLP, resolvedFromFollowed.first().sourceType)
+        assertEquals("https://www.bilibili.com/video/BV1v7yGzsEVi", resolvedFromFollowed.first().originalUrl)
+        assertEquals("Bilibili Video", resolvedFromFollowed.first().fileName)
+        assertFalse(resolvedFromFollowed.first().fileName.endsWith(".bin"))
+
+        // 2. Unfollowed 302 Location redirect to youtu.be via MockWebServer
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .addHeader("Location", "https://youtu.be/dQw4w9WgXcQ")
+        )
+        server.start()
+        try {
+            val noFollowClient = OkHttpClient.Builder().followRedirects(false).build()
+            val resolvedFromLocation = resolver.resolve(
+                url = server.url("/go").toString(),
+                httpClientOverride = noFollowClient
+            )
+            assertEquals(1, resolvedFromLocation.size)
+            assertEquals(SourceType.YTDLP, resolvedFromLocation.first().sourceType)
+            assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", resolvedFromLocation.first().originalUrl)
+            assertEquals("YouTube Video", resolvedFromLocation.first().fileName)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `database migration 2 to 3 adds exportedUrisJson and additionalOutputPathsJson columns`() {
+        val db = mockk<SupportSQLiteDatabase>(relaxed = true)
+        AppDatabase.MIGRATION_2_3.migrate(db)
+        verify {
+            db.execSQL("ALTER TABLE downloads ADD COLUMN exportedUrisJson TEXT NOT NULL DEFAULT '[]'")
+        }
+        verify {
+            db.execSQL("ALTER TABLE downloads ADD COLUMN additionalOutputPathsJson TEXT NOT NULL DEFAULT '[]'")
+        }
+    }
+
+    @Test
+    fun `orchestrator cancelAndDeleteNow handles completed optional deletion and cleans temp files`() = runTest {
+        val tmpDir = Files.createTempDirectory("ghost_delete_test").toFile()
+        mockkStatic(Uri::class)
+        mockkStatic(DocumentsContract::class)
+        try {
+            val contentResolver = mockk<ContentResolver>(relaxed = true)
+            val context = mockk<android.content.Context>(relaxed = true)
+            every { context.filesDir } returns tmpDir
+            every { context.contentResolver } returns contentResolver
+
+            val okUri = mockk<Uri>(relaxed = true) { every { scheme } returns "content" }
+            val secErrUri = mockk<Uri>(relaxed = true) { every { scheme } returns "content" }
+            val safUri = mockk<Uri>(relaxed = true) { every { scheme } returns "content" }
+            every { Uri.parse("content://media/external/downloads/101") } returns okUri
+            every { Uri.parse("content://media/external/downloads/102") } returns secErrUri
+            every { Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2Fsub.srt") } returns safUri
+            every { DocumentsContract.isDocumentUri(context, okUri) } returns false
+            every { DocumentsContract.isDocumentUri(context, secErrUri) } returns false
+            every { DocumentsContract.isDocumentUri(context, safUri) } returns true
+            every { DocumentsContract.deleteDocument(contentResolver, safUri) } returns true
+            every { contentResolver.delete(okUri, null, null) } returns 1
+            every { contentResolver.delete(secErrUri, null, null) } throws SecurityException("Ownership changed")
+
+            // 1. Completed task with deleteFiles = false: keeps internal file and exported URIs
+            val keepFile = File(tmpDir, "kept_video.mp4").apply { writeText("video") }
+            val keepTask = DownloadTaskEntity(
+                id = "keep_task",
+                originalUrl = "https://www.bilibili.com/video/BV1v7yGzsEVi",
+                fileName = "kept_video.mp4",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = keepFile.absolutePath,
+                exportedUrisJson = """["content://media/external/downloads/101"]"""
+            )
+
+            // 2. Completed task with deleteFiles = true: deletes internal + extra + MediaStore/SAF URIs cleanly
+            val delVideo = File(tmpDir, "del_video.mp4").apply { writeText("video") }
+            val delSub = File(tmpDir, "del_video.en.srt").apply { writeText("sub") }
+            val delAudio = File(tmpDir, "del_video.mp3").apply { writeText("audio") }
+            val delTask = DownloadTaskEntity(
+                id = "del_task",
+                originalUrl = "https://www.bilibili.com/video/BV1v7yGzsEVi",
+                fileName = "del_video.mp4",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = delVideo.absolutePath,
+                convertedAudioPath = delAudio.absolutePath,
+                additionalOutputPathsJson = """["${delSub.absolutePath.replace("\\", "\\\\")}"]""",
+                exportedUrisJson = """["content://media/external/downloads/101","content://media/external/downloads/102","content://com.android.externalstorage.documents/document/primary%3ADownload%2Fsub.srt"]"""
+            )
+
+            // 3. Paused task: always wipes partial file, .part, and staging dir
+            val partialFile = File(tmpDir, "paused_video.mp4").apply { writeText("partial") }
+            val partTempFile = File("${partialFile.absolutePath}.part").apply { writeText("part") }
+            val stagingDir = File(tmpDir, "ytdlp_staging/paused_task").apply {
+                mkdirs()
+                File(this, "frag.part").writeText("frag")
+            }
+            val pausedTask = DownloadTaskEntity(
+                id = "paused_task",
+                originalUrl = "https://www.bilibili.com/video/BV1v7yGzsEVi",
+                fileName = "paused_video.mp4",
+                status = DownloadStatus.PAUSED,
+                outputFilePath = partialFile.absolutePath
+            )
+
+            val dao = mockk<DownloadDao>(relaxed = true)
+            every { dao.observeAll() } returns flowOf(emptyList())
+            coEvery { dao.getByStatuses(any()) } returns listOf(pausedTask)
+            coEvery { dao.getById("keep_task") } returns keepTask
+            coEvery { dao.getById("del_task") } returns delTask
+            coEvery { dao.getById("paused_task") } returns pausedTask
+
+            val orchestrator = DownloadOrchestrator(
+                context = context,
+                dao = dao,
+                settingsRepository = mockk(relaxed = true),
+                linkResolver = LinkResolver(OkHttpClient()),
+                downloadEngine = SegmentedDownloadEngine(OkHttpClient()),
+                ffmpegConverter = FfmpegAudioConverter()
+            )
+
+            orchestrator.cancelAndDeleteNow("keep_task", deleteFiles = false)
+            assertTrue(keepFile.exists())
+            coVerify { dao.deleteById("keep_task") }
+            verify(exactly = 0) { contentResolver.delete(any(), any(), any()) }
+
+            orchestrator.cancelAndDeleteNow("del_task", deleteFiles = true)
+            assertFalse(delVideo.exists())
+            assertFalse(delSub.exists())
+            assertFalse(delAudio.exists())
+            coVerify { dao.deleteById("del_task") }
+            verify(exactly = 1) { contentResolver.delete(okUri, null, null) }
+            verify(exactly = 1) { contentResolver.delete(secErrUri, null, null) }
+            verify(exactly = 1) { DocumentsContract.deleteDocument(contentResolver, safUri) }
+
+            orchestrator.cancelAndDeleteNow("paused_task", deleteFiles = false)
+            assertFalse(partialFile.exists())
+            assertFalse(partTempFile.exists())
+            assertFalse(stagingDir.exists())
+            coVerify { dao.deleteById("paused_task") }
+        } finally {
+            unmockkStatic(DocumentsContract::class)
+            unmockkStatic(Uri::class)
             tmpDir.deleteRecursively()
         }
     }

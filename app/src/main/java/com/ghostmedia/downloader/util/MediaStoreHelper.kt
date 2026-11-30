@@ -144,6 +144,43 @@ object MediaStoreHelper {
         }
     }
 
+    /**
+     * Deletes an exported MediaStore, SAF document, or file:// URI.
+     * Catches SecurityException cleanly when external files were moved/deleted or ownership changed.
+     */
+    fun deleteExportedUri(context: Context, uriString: String): Boolean {
+        val trimmed = uriString.trim()
+        if (trimmed.isBlank()) return false
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val file = uri.path?.let(::File) ?: return false
+            return runCatching { !file.exists() || file.delete() }.getOrDefault(false)
+        }
+
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            val resolver = context.contentResolver
+            if (DocumentsContract.isDocumentUri(context, uri)) {
+                val docDeleted = try {
+                    DocumentsContract.deleteDocument(resolver, uri)
+                } catch (_: SecurityException) {
+                    return false
+                } catch (_: Exception) {
+                    false
+                }
+                if (docDeleted) return true
+            }
+            return try {
+                resolver.delete(uri, null, null) > 0
+            } catch (_: SecurityException) {
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+        return false
+    }
+
     private fun isInPublicMediaDirectory(file: File): Boolean {
         val canonical = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
         val publicRoots = listOfNotNull(
