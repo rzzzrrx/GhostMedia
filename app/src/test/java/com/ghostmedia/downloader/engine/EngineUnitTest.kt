@@ -2430,7 +2430,7 @@ class EngineUnitTest {
         // Failure fallback case: 500 on both HEAD and GET
         server.enqueue(MockResponse().setResponseCode(500))
         server.enqueue(MockResponse().setResponseCode(500))
-        server.start()
+
 
         val tmpDir = Files.createTempDirectory("ghost_bili_short_test").toFile()
         try {
