@@ -28,6 +28,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.URI
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -449,14 +450,13 @@ class YtDlpEngine(
         if (trimmed.isBlank()) return trimmed
 
         val expanded = if (isBilibiliShortHost(trimmed)) {
-            val customResolved = if (shortUrlResolver != null) {
-                runCatching { shortUrlResolver.invoke(trimmed, proxyUrl) }.getOrNull()
-            } else {
-                null
+            val resolver = shortUrlResolver
+            val customResolved = resolver?.let { nonNullResolver ->
+                runCatching { nonNullResolver.invoke(trimmed, proxyUrl) }.getOrNull()
             }
             when {
                 !customResolved.isNullOrBlank() -> customResolved.trim()
-                shortUrlResolver != null -> trimmed
+                resolver != null -> trimmed
                 else -> {
                     val client = httpClientOverride ?: httpClient ?: defaultRedirectHttpClient
                     expandBilibiliShortUrl(trimmed, client)
@@ -534,10 +534,12 @@ class YtDlpEngine(
         )
         private val defaultRedirectHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
-                .dns { hostname ->
-                    val addresses = Dns.SYSTEM.lookup(hostname)
-                    addresses.filterIsInstance<Inet4Address>().ifEmpty { addresses }
-                }
+                .dns(object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> {
+                        val addresses = Dns.SYSTEM.lookup(hostname)
+                        return addresses.filterIsInstance<Inet4Address>().ifEmpty { addresses }
+                    }
+                })
                 .build()
         }
         private val BARE_CLASS_NAME_REGEX = Regex("""^[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)+$""")

@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -2434,7 +2435,10 @@ class EngineUnitTest {
         val tmpDir = Files.createTempDirectory("ghost_bili_short_test").toFile()
         try {
             val loopbackClient = OkHttpClient.Builder()
-                .dns { listOf(InetAddress.getLoopbackAddress()) }
+                .dns(object : Dns {
+                    override fun lookup(hostname: String): List<InetAddress> =
+                        listOf(InetAddress.getLoopbackAddress())
+                })
                 .build()
 
             val expandedFromGet = YtDlpEngine.expandBilibiliShortUrl(
