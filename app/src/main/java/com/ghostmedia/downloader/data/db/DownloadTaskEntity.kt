@@ -34,6 +34,8 @@ data class DownloadTaskEntity(
     val conversionProgress: Float = 0f,
     val conversionMessage: String? = null,
     val protocolMetadataJson: String = "{}",
+    val exportedUrisJson: String = "[]",
+    val additionalOutputPathsJson: String = "[]",
     val createdAt: Long = System.currentTimeMillis(),
     val completedAt: Long? = null
 )

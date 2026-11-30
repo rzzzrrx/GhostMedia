@@ -10,8 +10,6 @@ data class ParsedDownloadIntent(
 
 object IntentDownloadParser {
 
-    private val urlRegex = Regex("""https?://\S+""")
-
     fun parse(intent: Intent?): ParsedDownloadIntent? {
         if (intent == null) return null
         val extracted = when (intent.action) {
@@ -20,7 +18,7 @@ object IntentDownloadParser {
             else -> null
         } ?: return null
 
-        val url = urlRegex.find(extracted)?.value ?: return null
+        val url = BatchUrlParser.extractPrimaryUrl(extracted) ?: return null
         val headers = extractHeaders(intent)
         val suggestedName = intent.getStringExtra("filename")
             ?: intent.getStringExtra("extra_filename")

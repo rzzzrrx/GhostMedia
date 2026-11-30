@@ -11,7 +11,6 @@ import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,6 +19,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.URI
@@ -63,9 +64,9 @@ enum class YtDlpQualityPreset(
     val isAudioOnly: Boolean = false
 ) {
     BEST("best", "Best", "bestvideo+bestaudio/best"),
-    P1080("1080p", "1080p", "bestvideo[height<=1080]+bestaudio/best[height<=1080]"),
-    P720("720p", "720p", "bestvideo[height<=720]+bestaudio/best[height<=720]"),
-    P480("480p", "480p", "bestvideo[height<=480]+bestaudio/best[height<=480]"),
+    P1080("1080p", "1080p", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"),
+    P720("720p", "720p", "bestvideo[height<=720]+bestaudio/best[height<=720]/best"),
+    P480("480p", "480p", "bestvideo[height<=480]+bestaudio/best[height<=480]/best"),
     AUDIO_ONLY("bestaudio", "Audio Only", "bestaudio/best", isAudioOnly = true);
 
     fun toQualityOption(): StreamQualityOption = StreamQualityOption(
@@ -83,7 +84,7 @@ enum class YtDlpQualityPreset(
  */
 class YtDlpEngine(
     private val context: Context,
-    private val readyDeferred: CompletableDeferred<Unit> = CompletableDeferred<Unit>().apply { complete(Unit) },
+    private val readyInitializer: suspend () -> Unit = {},
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val resolutionTimeoutMs: Long = DEFAULT_RESOLUTION_TIMEOUT_MS,
     private val logger: (isError: Boolean, message: String) -> Unit = { isError, message ->
@@ -105,9 +106,17 @@ class YtDlpEngine(
 ) {
     private val execScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeProcesses = ConcurrentHashMap<String, String>()
+    private val readyMutex = Mutex()
+    @Volatile
+    private var isReady = false
 
     suspend fun ensureReady() {
-        readyDeferred.await()
+        if (isReady) return
+        readyMutex.withLock {
+            if (isReady) return
+            readyInitializer()
+            isReady = true
+        }
     }
 
     fun getActiveVersion(): String? = versionProvider(context.applicationContext)
@@ -187,9 +196,20 @@ class YtDlpEngine(
                 proxyUrl = proxyUrl
             )
 
+            val maskedProxyLabel = if (proxyUrl.isNullOrBlank()) {
+                "DIRECT"
+            } else {
+                maskProxyUrlCredentials(proxyUrl)
+            }
+            val commandForLog = sanitizeCommandForLog(dlReq.buildCommand())
+
             logger(
                 false,
-                "Starting single-pass yt-dlp taskId=$taskId processId=$processId url=$effectiveUrl playlist=$downloadPlaylist proxy=${if (proxyUrl.isNullOrBlank()) "DIRECT" else proxyUrl}"
+                "Starting single-pass yt-dlp taskId=$taskId processId=$processId url=$effectiveUrl playlist=$downloadPlaylist proxy=$maskedProxyLabel"
+            )
+            logger(
+                false,
+                "[$processId] buildCommand=$commandForLog"
             )
 
             val lastOutputAtMs = AtomicLong(clockMs())
@@ -460,26 +480,29 @@ class YtDlpEngine(
         )
         private val INTERMEDIATE_FORMAT_SUFFIX = Regex("""\.f\d+(\.[^.]+)$""")
 
+        private val PROXY_AUTH_REGEX = Regex("""^([a-zA-Z][a-zA-Z0-9+.-]*://)?([^/\s]+)@([^@\s]+)$""")
+
         fun defaultQualityPresets(): List<StreamQualityOption> =
             YtDlpQualityPreset.entries.map { it.toQualityOption() }
 
         fun resolveFormatSelector(selectedQualityId: String?): String {
-            if (selectedQualityId.isNullOrBlank()) {
+            val trimmed = selectedQualityId?.trim().orEmpty()
+            if (trimmed.isEmpty()) {
                 return YtDlpQualityPreset.BEST.formatSelector
             }
             return YtDlpQualityPreset.entries
-                .firstOrNull { it.id.equals(selectedQualityId, ignoreCase = true) }
+                .firstOrNull { it.id.equals(trimmed, ignoreCase = true) }
                 ?.formatSelector
-                ?: selectedQualityId
+                ?: trimmed
         }
 
         fun isAudioOnlySelection(selectedQualityId: String?): Boolean =
-            selectedQualityId.equals(YtDlpQualityPreset.AUDIO_ONLY.id, ignoreCase = true)
+            selectedQualityId?.trim().equals(YtDlpQualityPreset.AUDIO_ONLY.id, ignoreCase = true)
 
         fun placeholderTitleForUrl(rawUrl: String): String {
             val host = runCatching { URI(rawUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
             return when {
-                host.contains("bilibili") || host.contains("b23.tv") -> "Bilibili Video"
+                host.contains("bilibili") || host.contains("b23.tv") || host.contains("bili2233.cn") -> "Bilibili Video"
                 host.contains("youtube") || host.contains("youtu.be") -> "YouTube Video"
                 else -> "Video Download"
             }
@@ -534,10 +557,11 @@ class YtDlpEngine(
                 add("--no-playlist" to null)
             }
 
-            if (!proxyUrl.isNullOrBlank()) {
-                add("--proxy" to proxyUrl)
+            val trimmedProxy = proxyUrl?.trim().orEmpty()
+            if (trimmedProxy.isNotEmpty()) {
+                add("--proxy" to trimmedProxy)
             } else {
-                add("--proxy" to "")
+                add("--proxy=" to null)
             }
 
             add("-f" to resolveFormatSelector(selectedQualityId))
@@ -556,6 +580,46 @@ class YtDlpEngine(
             }
 
             add("-o" to outputTemplate)
+        }
+
+        internal fun maskProxyUrlCredentials(proxyUrl: String): String {
+            val trimmed = proxyUrl.trim()
+            if (trimmed.isEmpty()) return ""
+            val uri = runCatching { URI(trimmed) }.getOrNull()
+            val rawUserInfo = uri?.rawUserInfo
+            if (!rawUserInfo.isNullOrEmpty()) {
+                val maskedAuth = if (rawUserInfo.contains(':')) "***:***" else "***"
+                return trimmed.replaceFirst("$rawUserInfo@", "$maskedAuth@")
+            }
+            val match = PROXY_AUTH_REGEX.matchEntire(trimmed) ?: return trimmed
+            val scheme = match.groupValues[1]
+            val userInfo = match.groupValues[2]
+            val hostAndRest = match.groupValues[3]
+            val maskedAuth = if (userInfo.contains(':')) "***:***" else "***"
+            return "$scheme$maskedAuth@$hostAndRest"
+        }
+
+        internal fun sanitizeCommandForLog(command: List<String>): List<String> {
+            if (command.isEmpty()) return emptyList()
+            val sanitized = ArrayList<String>(command.size)
+            var maskNextProxyValue = false
+            for (token in command) {
+                when {
+                    maskNextProxyValue -> {
+                        sanitized.add(maskProxyUrlCredentials(token))
+                        maskNextProxyValue = false
+                    }
+                    token == "--proxy" -> {
+                        sanitized.add(token)
+                        maskNextProxyValue = true
+                    }
+                    token.startsWith("--proxy=") -> {
+                        sanitized.add("--proxy=${maskProxyUrlCredentials(token.removePrefix("--proxy="))}")
+                    }
+                    else -> sanitized.add(token)
+                }
+            }
+            return sanitized
         }
 
         internal fun buildDownloadRequest(
@@ -577,7 +641,14 @@ class YtDlpEngine(
                 speedLimitKbPerSec = speedLimitKbPerSec,
                 proxyUrl = proxyUrl
             ).forEach { (flag, value) ->
-                if (value == null) addOption(flag) else addOption(flag, value)
+                if (value == null) {
+                    addOption(flag)
+                } else {
+                    require(value.isNotBlank()) {
+                        "Option '$flag' must not pass a blank value to YoutubeDLRequest.addOption"
+                    }
+                    addOption(flag, value)
+                }
             }
         }
 

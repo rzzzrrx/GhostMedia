@@ -74,6 +74,27 @@ class IntentDownloadParserTest {
     }
 
     @Test
+    fun `parse extracts clean bilibili url from ACTION_SEND share text`() {
+        val intent = mockk<Intent>(relaxed = true) {
+            every { action } returns Intent.ACTION_SEND
+            every { getStringExtra(Intent.EXTRA_TEXT) } returns "【标题】https://b23.tv/BV1v7yGzsEVi【哔哩哔哩】"
+            every { getBundleExtra("com.android.browser.headers") } returns null
+            every { getStringExtra("Referer") } returns null
+            every { getStringExtra("referer") } returns null
+            every { getStringExtra("Cookie") } returns null
+            every { getStringExtra("cookies") } returns null
+            every { getStringExtra("User-Agent") } returns null
+            every { getStringExtra("user_agent") } returns null
+            every { getStringExtra("filename") } returns null
+            every { getStringExtra("extra_filename") } returns null
+            every { getStringExtra(Intent.EXTRA_TITLE) } returns null
+        }
+
+        val parsed = IntentDownloadParser.parse(intent)
+        assertEquals("https://b23.tv/BV1v7yGzsEVi", parsed?.url)
+    }
+
+    @Test
     fun `parse returns null when no http url is present`() {
         val intent = mockk<Intent>(relaxed = true) {
             every { action } returns Intent.ACTION_SEND

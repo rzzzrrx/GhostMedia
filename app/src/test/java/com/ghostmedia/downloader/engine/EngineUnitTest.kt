@@ -1,14 +1,23 @@
 package com.ghostmedia.downloader.engine
 
+import android.content.ContentResolver
+import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.ghostmedia.downloader.data.db.AppDatabase
+import com.ghostmedia.downloader.data.db.DownloadDao
+import com.ghostmedia.downloader.data.db.DownloadTaskEntity
 import com.ghostmedia.downloader.data.model.AudioConversionRequest
 import com.ghostmedia.downloader.data.model.AudioFormat
 import com.ghostmedia.downloader.data.model.ChunkSegment
 import com.ghostmedia.downloader.data.model.DownloadCategory
+import com.ghostmedia.downloader.data.model.DownloadStatus
 import com.ghostmedia.downloader.data.model.ProxyConfig
 import com.ghostmedia.downloader.data.model.ProxyType
 import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.model.TaskProxyMode
 import com.ghostmedia.downloader.data.settings.AppSettings
+import com.ghostmedia.downloader.data.settings.SettingsRepository
 import com.ghostmedia.downloader.engine.browser.AdBlocker
 import com.ghostmedia.downloader.engine.download.BandwidthEstimator
 import com.ghostmedia.downloader.engine.download.ChunkHttpException
@@ -29,19 +38,33 @@ import com.ghostmedia.downloader.engine.protocol.HlsDashDownloader
 import com.ghostmedia.downloader.engine.protocol.HlsParser
 import com.ghostmedia.downloader.engine.protocol.YtDlpEngine
 import com.ghostmedia.downloader.engine.protocol.YtDlpExecResult
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
 import com.ghostmedia.downloader.engine.resolver.MegaCrypto
 import com.ghostmedia.downloader.engine.resolver.toHex
 import com.ghostmedia.downloader.util.BatchUrlParser
 import com.ghostmedia.downloader.util.ClipboardLinkDetector
-import kotlinx.coroutines.CompletableDeferred
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
+import io.mockk.verify
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import okhttp3.Headers
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.TlsVersion
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -71,7 +94,10 @@ import java.net.SocketTimeoutException
 import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
@@ -1714,9 +1740,12 @@ class EngineUnitTest {
         assertTrue(directAutoOpts.any { it.first == "--extractor-retries" && it.second == "1" })
         assertTrue(directAutoOpts.any { it.first == "--no-playlist" })
         assertFalse(directAutoOpts.any { it.first == "--yes-playlist" })
-        assertTrue(directAutoOpts.any { it.first == "--proxy" && it.second == "" })
+        assertTrue(directAutoOpts.any { it.first == "--proxy=" && it.second == null })
+        assertFalse(directAutoOpts.any { it.second != null && it.second!!.isBlank() })
         assertTrue(directAutoOpts.any { it.first == "--concurrent-fragments" && it.second == "4" })
-        assertTrue(directAutoOpts.any { it.first == "-f" && it.second == "bestvideo[height<=1080]+bestaudio/best[height<=1080]" })
+        assertTrue(directAutoOpts.any { it.first == "-f" && it.second == "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best" })
+        assertEquals("bestvideo[height<=720]+bestaudio/best[height<=720]/best", YtDlpEngine.resolveFormatSelector("720p"))
+        assertEquals("bestvideo[height<=480]+bestaudio/best[height<=480]/best", YtDlpEngine.resolveFormatSelector("480p"))
         assertTrue(directAutoOpts.any { it.first == "--merge-output-format" && it.second == "mp4" })
 
         val playlistProxyOpts = YtDlpEngine.buildDownloadOptionPairs(
@@ -1736,6 +1765,88 @@ class EngineUnitTest {
         assertFalse(playlistProxyOpts.any { it.first == "--merge-output-format" })
         assertTrue(playlistProxyOpts.any { it.first == "--limit-rate" && it.second == "2048K" })
         assertTrue(playlistProxyOpts.any { it.first == "--write-subs" })
+    }
+
+    @Test
+    fun `yt-dlp YoutubeDLRequest buildCommand keeps -f paired with format selector and uses single-token --proxy= in Direct mode`() = runTest {
+        val targetUrl = "https://www.youtube.com/watch?v=u_QS0sjg6YU"
+        val presets = listOf(
+            "480p" to "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            "1080p" to "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+        )
+        val directProxyInputs = listOf(null, "", "   ")
+
+        for (directProxy in directProxyInputs) {
+            for ((presetId, expectedFormat) in presets) {
+                val request: YoutubeDLRequest = YtDlpEngine.buildDownloadRequest(
+                    effectiveUrl = targetUrl,
+                    outputTemplate = "/tmp/staging/%(title).180B.%(ext)s",
+                    threadCount = 0,
+                    selectedQualityId = presetId,
+                    downloadSubtitles = false,
+                    downloadPlaylist = false,
+                    speedLimitKbPerSec = 0,
+                    proxyUrl = directProxy
+                )
+                val cmd = request.buildCommand()
+
+                assertTrue("Expected single-token --proxy= in $cmd", cmd.contains("--proxy="))
+                assertFalse("Unexpected bare --proxy in Direct mode: $cmd", cmd.contains("--proxy"))
+
+                cmd.forEachIndexed { idx, token ->
+                    if (token == "--proxy") {
+                        val next = cmd.getOrNull(idx + 1)
+                        assertNotNull(next)
+                        assertFalse("Bare --proxy preceded flag $next in $cmd", next!!.startsWith("-"))
+                    }
+                }
+
+                val formatFlagIdx = cmd.indexOf("-f")
+                assertTrue("Expected -f flag in $cmd", formatFlagIdx >= 0 && formatFlagIdx + 1 < cmd.size)
+                assertEquals(expectedFormat, cmd[formatFlagIdx + 1])
+                assertEquals(targetUrl, cmd.last())
+            }
+        }
+
+        // Verify explicit proxy credentials are masked when logging buildCommand()
+        val tmpDir = Files.createTempDirectory("ghost_yt_proxy_log").toFile()
+        val logs = mutableListOf<String>()
+        try {
+            val context = mockk<android.content.Context>(relaxed = true)
+            val engine = YtDlpEngine(
+                context = context,
+                logger = { _, msg -> synchronized(logs) { logs.add(msg) } },
+                requestExecutor = { req, _, callback ->
+                    val cmd = req.buildCommand()
+                    val proxyIdx = cmd.indexOf("--proxy")
+                    assertTrue(proxyIdx >= 0 && proxyIdx + 1 < cmd.size)
+                    assertEquals("http://alice:s3cr3t@127.0.0.1:8080", cmd[proxyIdx + 1])
+                    val fIdx = cmd.indexOf("-f")
+                    assertEquals("bestvideo[height<=480]+bestaudio/best[height<=480]/best", cmd[fIdx + 1])
+
+                    val outFile = File(tmpDir, "Sample.mp4")
+                    outFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+                    callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
+                    YtDlpExecResult(out = "", err = "", exitCode = 0)
+                },
+                versionProvider = { "2026.11.25" }
+            )
+
+            engine.download(
+                taskId = "proxy_log_task",
+                originalUrl = targetUrl,
+                stagingDir = tmpDir,
+                selectedQualityId = "480p",
+                proxyUrl = "http://alice:s3cr3t@127.0.0.1:8080"
+            ) {}
+
+            val buildCmdLog = logs.firstOrNull { it.contains("buildCommand=") }
+            assertNotNull("Expected buildCommand log entry", buildCmdLog)
+            assertTrue(buildCmdLog!!.contains("http://***:***@127.0.0.1:8080"))
+            assertFalse(logs.any { it.contains("alice") || it.contains("s3cr3t") })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     @Test
@@ -1795,10 +1906,9 @@ class EngineUnitTest {
         val snapshots = mutableListOf<DownloadProgressSnapshot>()
 
         try {
-            val context = io.mockk.mockk<android.content.Context>(relaxed = true)
+            val context = mockk<android.content.Context>(relaxed = true)
             val engine = YtDlpEngine(
                 context = context,
-                readyDeferred = CompletableDeferred<Unit>().apply { complete(Unit) },
                 logger = { _, msg -> synchronized(logs) { logs.add(msg) } },
                 requestExecutor = { _, processId, callback ->
                     assertTrue(processId.startsWith("yt_task1_"))
@@ -1848,13 +1958,12 @@ class EngineUnitTest {
     fun `yt-dlp surfaces real stderr on failure and destroys process on cancellation or timeout`() = runTest {
         val tmpDir = Files.createTempDirectory("ghost_yt_fail_cancel").toFile()
         try {
-            val context = io.mockk.mockk<android.content.Context>(relaxed = true)
-            val destroyedIds = mutableListOf<String>()
+            val context = mockk<android.content.Context>(relaxed = true)
+            val destroyedIds = CopyOnWriteArrayList<String>()
 
             // 1. Real stderr surfaced immediately on failure
             val failEngine = YtDlpEngine(
                 context = context,
-                readyDeferred = CompletableDeferred<Unit>().apply { complete(Unit) },
                 requestExecutor = { _, _, callback ->
                     callback(0f, -1L, "WARNING: [youtube] Falling back")
                     callback(0f, -1L, "ERROR: [youtube] abc123: Video unavailable")
@@ -1879,15 +1988,19 @@ class EngineUnitTest {
             assertTrue(failure!!.message!!.contains("ERROR: [youtube] abc123: Video unavailable"))
 
             // 2. Resolution timeout invokes destroyProcessById and fails fast
+            val timeoutUnblock = CountDownLatch(1)
             val timeoutEngine = YtDlpEngine(
                 context = context,
-                readyDeferred = CompletableDeferred<Unit>().apply { complete(Unit) },
                 resolutionTimeoutMs = 80L,
                 requestExecutor = { _, _, _ ->
-                    Thread.sleep(500L)
+                    timeoutUnblock.await(5, TimeUnit.SECONDS)
                     YtDlpExecResult(out = "", err = "", exitCode = 0)
                 },
-                processDestroyer = { pid -> destroyedIds.add(pid); true },
+                processDestroyer = { pid ->
+                    destroyedIds.add(pid)
+                    timeoutUnblock.countDown()
+                    true
+                },
                 versionProvider = { "2026.11.25" }
             )
 
@@ -1906,16 +2019,22 @@ class EngineUnitTest {
             assertTrue(destroyedIds.any { it.startsWith("yt_timeout_task_") })
 
             // 3. Cancellation destroys active processId immediately
+            val cancelExecStarted = CountDownLatch(1)
+            val cancelExecUnblock = CountDownLatch(1)
             val cancelEngine = YtDlpEngine(
                 context = context,
-                readyDeferred = CompletableDeferred<Unit>().apply { complete(Unit) },
                 resolutionTimeoutMs = 10_000L,
                 requestExecutor = { _, _, callback ->
                     callback(0f, -1L, "[youtube] Extracting URL")
-                    Thread.sleep(500L)
+                    cancelExecStarted.countDown()
+                    cancelExecUnblock.await(5, TimeUnit.SECONDS)
                     YtDlpExecResult(out = "", err = "", exitCode = 0)
                 },
-                processDestroyer = { pid -> destroyedIds.add(pid); true },
+                processDestroyer = { pid ->
+                    destroyedIds.add(pid)
+                    cancelExecUnblock.countDown()
+                    true
+                },
                 versionProvider = { "2026.11.25" }
             )
 
@@ -1926,10 +2045,322 @@ class EngineUnitTest {
                     stagingDir = File(tmpDir, "cancel")
                 ) {}
             }
-            delay(50L)
+            withContext(Dispatchers.IO) {
+                assertTrue(
+                    "Expected yt-dlp executor to start before cancellation",
+                    cancelExecStarted.await(5, TimeUnit.SECONDS)
+                )
+            }
             job.cancelAndJoin()
             assertTrue(destroyedIds.any { it.startsWith("yt_cancel_task_") })
         } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `yt-dlp ensureReady retries after transient init failure and subtitle mime types resolve`() = runTest {
+        val attempts = AtomicInteger(0)
+        val context = mockk<android.content.Context>(relaxed = true)
+        val engine = YtDlpEngine(
+            context = context,
+            readyInitializer = {
+                if (attempts.incrementAndGet() == 1) {
+                    throw IOException("Transient init failure")
+                }
+            }
+        )
+
+        var firstErr: Throwable? = null
+        try {
+            engine.ensureReady()
+        } catch (t: Throwable) {
+            firstErr = t
+        }
+        assertNotNull(firstErr)
+        assertEquals(1, attempts.get())
+
+        // Second call retries and succeeds, then third call is cached as ready
+        engine.ensureReady()
+        engine.ensureReady()
+        assertEquals(2, attempts.get())
+
+        assertEquals("text/vtt", LinkResolver.guessMimeFromFileName("video.en.vtt"))
+        assertEquals("application/x-subrip", LinkResolver.guessMimeFromFileName("video.en.srt"))
+    }
+
+    @Test
+    fun `orchestrator staging cleanup retains active or retryable tasks and removes orphaned dirs`() = runTest {
+        val tmpDir = Files.createTempDirectory("ghost_staging_sweep").toFile()
+        try {
+            val stagingRoot = File(tmpDir, "ytdlp_staging").apply { mkdirs() }
+            val activeDir = File(stagingRoot, "active_task").apply { mkdirs(); File(this, "part.tmp").writeText("a") }
+            val failedDir = File(stagingRoot, "failed_task").apply { mkdirs(); File(this, "part.tmp").writeText("b") }
+            val orphanDir = File(stagingRoot, "orphan_task").apply { mkdirs(); File(this, "part.tmp").writeText("c") }
+            val completedDir = File(stagingRoot, "completed_task").apply { mkdirs(); File(this, "part.tmp").writeText("d") }
+
+            val context = mockk<android.content.Context>(relaxed = true)
+            every { context.filesDir } returns tmpDir
+
+            val dao = mockk<DownloadDao>(relaxed = true)
+            every { dao.observeAll() } returns flowOf(emptyList())
+            coEvery { dao.getByStatuses(any()) } returns listOf(
+                DownloadTaskEntity(id = "active_task", originalUrl = "https://youtu.be/a", fileName = "a", status = DownloadStatus.PAUSED),
+                DownloadTaskEntity(id = "failed_task", originalUrl = "https://youtu.be/b", fileName = "b", status = DownloadStatus.FAILED)
+            )
+
+            val orchestrator = DownloadOrchestrator(
+                context = context,
+                dao = dao,
+                settingsRepository = mockk(relaxed = true),
+                linkResolver = LinkResolver(OkHttpClient()),
+                downloadEngine = SegmentedDownloadEngine(OkHttpClient()),
+                ffmpegConverter = FfmpegAudioConverter()
+            )
+
+            orchestrator.cleanupOrphanedStagingDirs()
+
+            assertTrue(activeDir.exists())
+            assertTrue(failedDir.exists())
+            assertFalse(orphanDir.exists())
+            assertFalse(completedDir.exists())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `bilibili detection covers all bilibili domains and extracts urls from pasted share text`() = runTest {
+        val bilibiliUrls = listOf(
+            "https://www.bilibili.com/video/BV1v7yGzsEVi",
+            "https://www.bilibili.com/video/BV1v7yGzsEVi?p=2&share_source=copy_web",
+            "https://m.bilibili.com/video/BV1v7yGzsEVi",
+            "https://bilibili.com/video/BV1v7yGzsEVi",
+            "https://www.bilibili.tv/en/video/2048912345",
+            "https://bilibili.tv/video/2048912345",
+            "https://b23.tv/BV1v7yGzsEVi",
+            "https://bili2233.cn/abc123"
+        )
+
+        val resolver = LinkResolver(OkHttpClient())
+        for (url in bilibiliUrls) {
+            assertTrue("Expected LinkResolver.isYtDlpUrl true for $url", LinkResolver.isYtDlpUrl(url))
+            assertTrue("Expected BatchUrlParser.isBilibiliUrl true for $url", BatchUrlParser.isBilibiliUrl(url))
+            assertEquals("Expected SourceType.YTDLP in BatchUrlParser for $url", SourceType.YTDLP, BatchUrlParser.detectSourceType(url))
+            assertEquals("Expected SourceType.YTDLP in LinkResolver for $url", SourceType.YTDLP, resolver.detectSourceType(url))
+            assertTrue("Expected clipboard detector match for $url", ClipboardLinkDetector.isLikelyDownloadLink(url))
+
+            val resolved = resolver.resolve(url)
+            assertEquals(1, resolved.size)
+            assertEquals(SourceType.YTDLP, resolved.first().sourceType)
+            assertEquals("Bilibili Video", resolved.first().fileName)
+            assertFalse(resolved.first().fileName.endsWith(".bin"))
+        }
+
+        // Negative checks: non-Bilibili domains must not match
+        assertFalse(LinkResolver.isYtDlpUrl("https://evil-bilibili.com/video.mp4"))
+        assertFalse(LinkResolver.isYtDlpUrl("https://google.com/?q=bilibili.com"))
+        assertEquals(SourceType.DIRECT, resolver.detectSourceType("https://evil-bilibili.com/video.mp4"))
+
+        // Pasted share text with title + embedded link (with CJK brackets & punctuation)
+        val shareTexts = listOf(
+            "【4K60FPS】Awesome Bilibili Video https://www.bilibili.com/video/BV1v7yGzsEVi?share_source=copy_web" to
+                "https://www.bilibili.com/video/BV1v7yGzsEVi?share_source=copy_web",
+            "【标题】https://b23.tv/BV1v7yGzsEVi【哔哩哔哩】" to
+                "https://b23.tv/BV1v7yGzsEVi",
+            "Check this out：https://m.bilibili.com/video/BV1v7yGzsEVi！" to
+                "https://m.bilibili.com/video/BV1v7yGzsEVi",
+            "Watch on bilibili.tv https://www.bilibili.tv/en/video/2048912345" to
+                "https://www.bilibili.tv/en/video/2048912345",
+            "Short share https://bili2233.cn/xyz987." to
+                "https://bili2233.cn/xyz987"
+        )
+
+        for ((shareText, expectedUrl) in shareTexts) {
+            assertEquals(expectedUrl, BatchUrlParser.extractPrimaryUrl(shareText))
+            assertEquals(expectedUrl, BatchUrlParser.extractShareUrlOrKeep(shareText))
+            val clipResult = ClipboardLinkDetector.classifyClipboardText(shareText, null)
+            assertNotNull("Expected clipboard detection for: $shareText", clipResult)
+            assertEquals(expectedUrl, clipResult!!.primaryUrl)
+            assertEquals(SourceType.YTDLP, BatchUrlParser.detectSourceType(shareText))
+        }
+    }
+
+    @Test
+    fun `link resolver re-classifies generic short url redirecting to bilibili or youtube as YTDLP instead of bin`() = runTest {
+        val resolver = LinkResolver(OkHttpClient())
+
+        // 1. Followed redirect whose final request URL lands on bilibili.com HTML page
+        val followedRedirectClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val redirectedReq = chain.request().newBuilder()
+                    .url("https://www.bilibili.com/video/BV1v7yGzsEVi")
+                    .build()
+                Response.Builder()
+                    .request(redirectedReq)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "text/html; charset=utf-8")
+                    .body("<html><body>Bilibili page</body></html>".toResponseBody("text/html".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val resolvedFromFollowed = resolver.resolve(
+            url = "https://short.example.com/abc",
+            httpClientOverride = followedRedirectClient
+        )
+        assertEquals(1, resolvedFromFollowed.size)
+        assertEquals(SourceType.YTDLP, resolvedFromFollowed.first().sourceType)
+        assertEquals("https://www.bilibili.com/video/BV1v7yGzsEVi", resolvedFromFollowed.first().originalUrl)
+        assertEquals("Bilibili Video", resolvedFromFollowed.first().fileName)
+        assertFalse(resolvedFromFollowed.first().fileName.endsWith(".bin"))
+
+        // 2. Unfollowed 302 Location redirect to youtu.be via MockWebServer
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .addHeader("Location", "https://youtu.be/dQw4w9WgXcQ")
+        )
+        server.start()
+        try {
+            val noFollowClient = OkHttpClient.Builder().followRedirects(false).build()
+            val resolvedFromLocation = resolver.resolve(
+                url = server.url("/go").toString(),
+                httpClientOverride = noFollowClient
+            )
+            assertEquals(1, resolvedFromLocation.size)
+            assertEquals(SourceType.YTDLP, resolvedFromLocation.first().sourceType)
+            assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", resolvedFromLocation.first().originalUrl)
+            assertEquals("YouTube Video", resolvedFromLocation.first().fileName)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `database migration 2 to 3 adds exportedUrisJson and additionalOutputPathsJson columns`() {
+        val db = mockk<SupportSQLiteDatabase>(relaxed = true)
+        AppDatabase.MIGRATION_2_3.migrate(db)
+        verify {
+            db.execSQL("ALTER TABLE downloads ADD COLUMN exportedUrisJson TEXT NOT NULL DEFAULT '[]'")
+        }
+        verify {
+            db.execSQL("ALTER TABLE downloads ADD COLUMN additionalOutputPathsJson TEXT NOT NULL DEFAULT '[]'")
+        }
+    }
+
+    @Test
+    fun `orchestrator cancelAndDeleteNow handles completed optional deletion and cleans temp files`() = runTest {
+        val tmpDir = Files.createTempDirectory("ghost_delete_test").toFile()
+        mockkStatic(Uri::class)
+        mockkStatic(DocumentsContract::class)
+        try {
+            val contentResolver = mockk<ContentResolver>(relaxed = true)
+            val context = mockk<android.content.Context>(relaxed = true)
+            every { context.filesDir } returns tmpDir
+            every { context.contentResolver } returns contentResolver
+
+            val okUri = mockk<Uri>(relaxed = true) { every { scheme } returns "content" }
+            val secErrUri = mockk<Uri>(relaxed = true) { every { scheme } returns "content" }
+            val safUri = mockk<Uri>(relaxed = true) { every { scheme } returns "content" }
+            every { Uri.parse("content://media/external/downloads/101") } returns okUri
+            every { Uri.parse("content://media/external/downloads/102") } returns secErrUri
+            every { Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2Fsub.srt") } returns safUri
+            every { DocumentsContract.isDocumentUri(context, okUri) } returns false
+            every { DocumentsContract.isDocumentUri(context, secErrUri) } returns false
+            every { DocumentsContract.isDocumentUri(context, safUri) } returns true
+            every { DocumentsContract.deleteDocument(contentResolver, safUri) } returns true
+            every { contentResolver.delete(okUri, null, null) } returns 1
+            every { contentResolver.delete(secErrUri, null, null) } throws SecurityException("Ownership changed")
+
+            // 1. Completed task with deleteFiles = false: keeps internal file and exported URIs
+            val keepFile = File(tmpDir, "kept_video.mp4").apply { writeText("video") }
+            val keepTask = DownloadTaskEntity(
+                id = "keep_task",
+                originalUrl = "https://www.bilibili.com/video/BV1v7yGzsEVi",
+                fileName = "kept_video.mp4",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = keepFile.absolutePath,
+                exportedUrisJson = """["content://media/external/downloads/101"]"""
+            )
+
+            // 2. Completed task with deleteFiles = true: deletes internal + extra + MediaStore/SAF URIs cleanly
+            val delVideo = File(tmpDir, "del_video.mp4").apply { writeText("video") }
+            val delSub = File(tmpDir, "del_video.en.srt").apply { writeText("sub") }
+            val delAudio = File(tmpDir, "del_video.mp3").apply { writeText("audio") }
+            val delTask = DownloadTaskEntity(
+                id = "del_task",
+                originalUrl = "https://www.bilibili.com/video/BV1v7yGzsEVi",
+                fileName = "del_video.mp4",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = delVideo.absolutePath,
+                convertedAudioPath = delAudio.absolutePath,
+                additionalOutputPathsJson = """["${delSub.absolutePath.replace("\\", "\\\\")}"]""",
+                exportedUrisJson = """["content://media/external/downloads/101","content://media/external/downloads/102","content://com.android.externalstorage.documents/document/primary%3ADownload%2Fsub.srt"]"""
+            )
+
+            // 3. Paused task: always wipes partial file, .part, and staging dir
+            val partialFile = File(tmpDir, "paused_video.mp4").apply { writeText("partial") }
+            val partTempFile = File("${partialFile.absolutePath}.part").apply { writeText("part") }
+            val stagingDir = File(tmpDir, "ytdlp_staging/paused_task").apply {
+                mkdirs()
+                File(this, "frag.part").writeText("frag")
+            }
+            val pausedTask = DownloadTaskEntity(
+                id = "paused_task",
+                originalUrl = "https://www.bilibili.com/video/BV1v7yGzsEVi",
+                fileName = "paused_video.mp4",
+                status = DownloadStatus.PAUSED,
+                outputFilePath = partialFile.absolutePath
+            )
+
+            val dao = mockk<DownloadDao>(relaxed = true)
+            every { dao.observeAll() } returns flowOf(emptyList())
+            coEvery { dao.getByStatuses(any()) } answers {
+                val statuses = firstArg<List<DownloadStatus>>()
+                if (DownloadStatus.PAUSED in statuses) listOf(pausedTask) else emptyList()
+            }
+            coEvery { dao.getById("keep_task") } returns keepTask
+            coEvery { dao.getById("del_task") } returns delTask
+            coEvery { dao.getById("paused_task") } returns pausedTask
+
+            val settingsRepository = mockk<SettingsRepository>(relaxed = true)
+            every { settingsRepository.settings } returns flowOf(AppSettings())
+
+            val orchestrator = DownloadOrchestrator(
+                context = context,
+                dao = dao,
+                settingsRepository = settingsRepository,
+                linkResolver = LinkResolver(OkHttpClient()),
+                downloadEngine = SegmentedDownloadEngine(OkHttpClient()),
+                ffmpegConverter = FfmpegAudioConverter()
+            )
+
+            orchestrator.cancelAndDeleteNow("keep_task", deleteFiles = false)
+            assertTrue(keepFile.exists())
+            coVerify { dao.deleteById("keep_task") }
+            verify(exactly = 0) { contentResolver.delete(any(), any(), any()) }
+
+            orchestrator.cancelAndDeleteNow("del_task", deleteFiles = true)
+            assertFalse(delVideo.exists())
+            assertFalse(delSub.exists())
+            assertFalse(delAudio.exists())
+            coVerify { dao.deleteById("del_task") }
+            verify(exactly = 1) { contentResolver.delete(okUri, null, null) }
+            verify(exactly = 1) { contentResolver.delete(secErrUri, null, null) }
+            verify(exactly = 1) { DocumentsContract.deleteDocument(contentResolver, safUri) }
+
+            orchestrator.cancelAndDeleteNow("paused_task", deleteFiles = false)
+            assertFalse(partialFile.exists())
+            assertFalse(partTempFile.exists())
+            assertFalse(stagingDir.exists())
+            coVerify { dao.deleteById("paused_task") }
+        } finally {
+            unmockkStatic(DocumentsContract::class)
+            unmockkStatic(Uri::class)
             tmpDir.deleteRecursively()
         }
     }

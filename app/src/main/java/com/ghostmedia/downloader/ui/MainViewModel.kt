@@ -12,6 +12,7 @@ import com.ghostmedia.downloader.data.model.MediaProbeInfo
 import com.ghostmedia.downloader.data.model.ProtocolDownloadConfig
 import com.ghostmedia.downloader.data.model.ProxyConfig
 import com.ghostmedia.downloader.data.model.ProxyType
+import com.ghostmedia.downloader.data.model.SourceType
 import com.ghostmedia.downloader.data.model.StreamQualityOption
 import com.ghostmedia.downloader.data.model.TaskProxyMode
 import com.ghostmedia.downloader.data.settings.AppSettings
@@ -313,10 +314,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateDialogUrl(url: String) {
-        val isYtDlp = LinkResolver.isYtDlpUrl(url)
+        val cleaned = BatchUrlParser.extractShareUrlOrKeep(url)
+        val isYtDlp = LinkResolver.isYtDlpUrl(cleaned)
         _addDialog.update { current ->
             current.copy(
-                url = url,
+                url = cleaned,
                 probeError = null,
                 resolvedItems = if (isYtDlp) emptyList() else current.resolvedItems,
                 selectedQuality = when {
@@ -489,12 +491,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             result.onSuccess { items ->
                 val first = items.firstOrNull()
+                val isYtDlpResolved = first?.sourceType == SourceType.YTDLP
                 _addDialog.update { current ->
                     current.copy(
                         isProbing = false,
                         probeError = null,
                         resolvedItems = items,
-                        editableFileName = first?.fileName ?: current.editableFileName,
+                        editableFileName = if (isYtDlpResolved) {
+                            current.editableFileName
+                        } else {
+                            first?.fileName ?: current.editableFileName
+                        },
                         selectedQuality = first?.availableQualities?.firstOrNull()
                     )
                 }
@@ -580,7 +587,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             password = password?.takeIf { it.isNotBlank() }
         )
     }
-    fun deleteDownload(id: String) = orchestrator.cancelAndDelete(id)
+    fun deleteDownload(id: String, deleteFiles: Boolean = false) =
+        orchestrator.cancelAndDelete(id, deleteFiles)
     fun clearFinished() = orchestrator.clearFinished()
 
     fun convertTaskNow(

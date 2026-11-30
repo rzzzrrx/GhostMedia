@@ -47,6 +47,7 @@ import com.ghostmedia.downloader.ui.screens.ConverterScreen
 import com.ghostmedia.downloader.ui.screens.DownloadsScreen
 import com.ghostmedia.downloader.ui.screens.SettingsScreen
 import com.ghostmedia.downloader.ui.theme.GhostMediaTheme
+import com.ghostmedia.downloader.util.BatchUrlParser
 
 private enum class AppTab(val label: String) {
     DOWNLOADS("Downloads"),
@@ -161,7 +162,7 @@ class MainActivity : ComponentActivity() {
                                 onPause = viewModel::pauseDownload,
                                 onResume = viewModel::resumeDownload,
                                 onUpdateLink = viewModel::updateTaskLink,
-                                onDelete = viewModel::deleteDownload,
+                                onDelete = { id, deleteFiles -> viewModel.deleteDownload(id, deleteFiles) },
                                 onClearFinished = viewModel::clearFinished,
                                 onConvertNow = viewModel::convertTaskNow
                             )
@@ -278,7 +279,7 @@ class MainActivity : ComponentActivity() {
             else -> null
         } ?: return
 
-        val urlMatch = Regex("""https?://\S+""").find(extracted)?.value ?: return
+        val urlMatch = BatchUrlParser.extractPrimaryUrl(extracted) ?: return
         val headers = extractHeadersFromIntent(intent)
         val suggestedName = intent.getStringExtra("filename")
             ?: intent.getStringExtra("extra_filename")

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -77,13 +78,14 @@ fun DownloadsScreen(
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
     onUpdateLink: (taskId: String, newUrl: String, headersText: String, password: String?) -> Unit,
-    onDelete: (String) -> Unit,
+    onDelete: (taskId: String, deleteFiles: Boolean) -> Unit,
     onClearFinished: () -> Unit,
     onConvertNow: (String, AudioFormat, Int, Boolean) -> Unit
 ) {
     var showSearch by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var editingLinkTask by remember { mutableStateOf<DownloadTaskEntity?>(null) }
+    var pendingDeleteTask by remember { mutableStateOf<DownloadTaskEntity?>(null) }
 
     val filteredTasks = remember(tasks, searchQuery) {
         if (searchQuery.isBlank()) tasks
@@ -342,7 +344,13 @@ fun DownloadsScreen(
                         task = task,
                         onPause = { onPause(task.id) },
                         onResume = { onResume(task.id) },
-                        onDelete = { onDelete(task.id) },
+                        onDelete = {
+                            if (task.status == DownloadStatus.COMPLETED) {
+                                pendingDeleteTask = task
+                            } else {
+                                onDelete(task.id, true)
+                            }
+                        },
                         onEditLink = { editingLinkTask = task }
                     )
                 }
@@ -357,6 +365,17 @@ fun DownloadsScreen(
             onSubmit = { newUrl, headersText, password ->
                 onUpdateLink(task.id, newUrl, headersText, password)
                 editingLinkTask = null
+            }
+        )
+    }
+
+    pendingDeleteTask?.let { task ->
+        RemoveCompletedDownloadDialog(
+            task = task,
+            onDismiss = { pendingDeleteTask = null },
+            onConfirm = { alsoDeleteFiles ->
+                onDelete(task.id, alsoDeleteFiles)
+                pendingDeleteTask = null
             }
         )
     }
@@ -628,7 +647,7 @@ private fun DownloadItemCard(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
-                            contentDescription = "Cancel download",
+                            contentDescription = if (isCompleted) "Remove download" else "Cancel download",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(18.dp)
                         )
@@ -707,6 +726,71 @@ private fun UpdateLinkDialog(
                 )
             ) {
                 Text("Update & Resume")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun RemoveCompletedDownloadDialog(
+    task: DownloadTaskEntity,
+    onDismiss: () -> Unit,
+    onConfirm: (alsoDeleteFiles: Boolean) -> Unit
+) {
+    var alsoDeleteFiles by remember(task.id) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = { Text("Remove from list") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Remove \"${task.fileName}\" from your downloads list?",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { alsoDeleteFiles = !alsoDeleteFiles }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Checkbox(
+                        checked = alsoDeleteFiles,
+                        onCheckedChange = { alsoDeleteFiles = it }
+                    )
+                    Text(
+                        text = "Also delete downloaded file(s)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(alsoDeleteFiles) },
+                colors = if (alsoDeleteFiles) {
+                    ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                } else {
+                    ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                }
+            ) {
+                Text(if (alsoDeleteFiles) "Delete" else "Remove")
             }
         },
         dismissButton = {
