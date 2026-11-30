@@ -650,7 +650,7 @@ class YtDlpEngine(
             }
 
             if (shouldUseAria2c(aria2cAvailable, proxyUrl)) {
-                add("--downloader" to "http,https:libaria2c.so")
+                add("--downloader" to "http:libaria2c.so")
                 val aria2cArgs = buildString {
                     append("aria2c:-x 8 -s 8 -k 1M --file-allocation=none --summary-interval=1")
                     if (speedLimitKbPerSec > 0) {

@@ -2534,7 +2534,7 @@ class EngineUnitTest {
             proxyUrl = null,
             aria2cAvailable = true
         )
-        assertTrue(directOpts.any { it.first == "--downloader" && it.second == "http,https:libaria2c.so" })
+        assertTrue(directOpts.any { it.first == "--downloader" && it.second == "http:libaria2c.so" })
         assertTrue(
             directOpts.any {
                 it.first == "--downloader-args" &&
@@ -2552,7 +2552,7 @@ class EngineUnitTest {
             proxyUrl = "http://127.0.0.1:8080",
             aria2cAvailable = true
         )
-        assertTrue(httpProxyLimitedOpts.any { it.first == "--downloader" && it.second == "http,https:libaria2c.so" })
+        assertTrue(httpProxyLimitedOpts.any { it.first == "--downloader" && it.second == "http:libaria2c.so" })
         assertTrue(
             httpProxyLimitedOpts.any {
                 it.first == "--downloader-args" &&
@@ -2586,7 +2586,7 @@ class EngineUnitTest {
 
             val dlIdx = capturedCmd.indexOf("--downloader")
             assertTrue("Expected --downloader in $capturedCmd", dlIdx >= 0 && dlIdx + 1 < capturedCmd.size)
-            assertEquals("http,https:libaria2c.so", capturedCmd[dlIdx + 1])
+            assertEquals("http:libaria2c.so", capturedCmd[dlIdx + 1])
 
             val argsIdx = capturedCmd.indexOf("--downloader-args")
             assertTrue("Expected --downloader-args in $capturedCmd", argsIdx >= 0 && argsIdx + 1 < capturedCmd.size)
