@@ -5,6 +5,7 @@ import com.ghostmedia.downloader.data.settings.AppSettings
 import okhttp3.CipherSuite
 import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
+import okhttp3.Dispatcher
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -86,14 +87,19 @@ object BrowserHttpProfile {
         }
         val socketFactory = BrowserTlsSocketFactory(sslContext.socketFactory)
         val chromeSpec = buildChromeConnectionSpec()
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 128
+            maxRequestsPerHost = 32
+        }
 
         val builder = OkHttpClient.Builder()
+            .dispatcher(dispatcher)
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
-            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectionSpecs(listOf(chromeSpec, ConnectionSpec.CLEARTEXT))
             .sslSocketFactory(socketFactory, trustManager)

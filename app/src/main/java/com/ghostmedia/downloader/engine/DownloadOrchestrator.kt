@@ -47,7 +47,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -106,7 +108,27 @@ class DownloadOrchestrator(
     private val _standaloneConversion = MutableStateFlow(StandaloneConversionState())
     val standaloneConversion: StateFlow<StandaloneConversionState> = _standaloneConversion.asStateFlow()
 
-    val downloads: Flow<List<DownloadTaskEntity>> = dao.observeAll()
+    private val liveProgress = MutableStateFlow<Map<String, DownloadProgressSnapshot>>(emptyMap())
+
+    val downloads: Flow<List<DownloadTaskEntity>> = combine(dao.observeAll(), liveProgress) { tasks, progressMap ->
+        if (progressMap.isEmpty()) {
+            tasks
+        } else {
+            tasks.map { task ->
+                val live = if (task.status == DownloadStatus.DOWNLOADING) progressMap[task.id] else null
+                if (live != null) {
+                    task.copy(
+                        downloadedBytes = live.downloadedBytes,
+                        totalBytes = if (live.totalBytes > 0L) live.totalBytes else task.totalBytes,
+                        speedBytesPerSec = live.speedBytesPerSec,
+                        chunksJson = json.encodeToString(live.chunks)
+                    )
+                } else {
+                    task
+                }
+            }
+        }
+    }
 
     init {
         scope.launch { cleanupOrphanedStagingDirs() }
@@ -833,10 +855,11 @@ class DownloadOrchestrator(
             val extraExportEntries = mutableListOf<Pair<File, DownloadCategory>>()
 
             val onProgressSnapshot: suspend (DownloadProgressSnapshot) -> Unit = { snapshot ->
+                liveProgress.update { it + (taskId to snapshot) }
                 val now = System.currentTimeMillis()
                 val isFinal = (snapshot.totalBytes > 0L && snapshot.downloadedBytes >= snapshot.totalBytes) ||
                     snapshot.speedBytesPerSec == 0L
-                if (isFinal || now - lastDbFlushMs >= 400L) {
+                if (isFinal || now - lastDbFlushMs >= PROGRESS_DB_FLUSH_INTERVAL_MS) {
                     lastDbFlushMs = now
                     dao.updateProgress(
                         id = taskId,
@@ -1090,6 +1113,8 @@ class DownloadOrchestrator(
                     errorMessage = DownloadErrorFormatter.format(e).toDisplayMessage()
                 )
             )
+        } finally {
+            liveProgress.update { it - taskId }
         }
     }
 
@@ -1212,6 +1237,7 @@ class DownloadOrchestrator(
     }
 
     companion object {
+        private const val PROGRESS_DB_FLUSH_INTERVAL_MS = 2000L
         private val RETAINED_STAGING_STATUSES = listOf(
             DownloadStatus.QUEUED,
             DownloadStatus.RESOLVING,

@@ -20,14 +20,17 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Headers
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.ProtocolException
 import java.net.URI
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -215,6 +218,27 @@ internal class ChunkHttpException(
 }
 
 /**
+ * Computes smoothed transfer speed (bytes/sec) over a sliding [windowMs] window from
+ * `(timestampMs, totalSessionBytes)` samples.
+ */
+internal class SlidingWindowSpeedTracker(
+    private val windowMs: Long = SegmentedDownloadEngine.SPEED_WINDOW_MS
+) {
+    private val samples = ArrayDeque<Pair<Long, Long>>()
+
+    fun recordAndCompute(nowMs: Long, totalSessionBytes: Long): Long {
+        samples.addLast(nowMs to totalSessionBytes)
+        while (samples.size > 2 && nowMs - samples.first().first > windowMs) {
+            samples.removeFirst()
+        }
+        val (oldestMs, oldestBytes) = samples.first()
+        val deltaBytes = (totalSessionBytes - oldestBytes).coerceAtLeast(0L)
+        val deltaMs = (nowMs - oldestMs).coerceAtLeast(1L)
+        return (deltaBytes * 1000L) / deltaMs
+    }
+}
+
+/**
  * IDM / Ghost-Downloader-3 inspired zero-merge multi-connection segmented downloader:
  * - Pre-allocates a single target file (`RandomAccessFile.setLength`).
  * - Multiple worker coroutines write directly to their byte offsets (zero post-download merge).
@@ -236,7 +260,7 @@ class SegmentedDownloadEngine(
 ) {
     companion object {
         const val AUTO_THREADS = 0
-        const val AUTO_MAX_THREADS = 16
+        const val AUTO_MAX_THREADS = 8
         const val AUTO_INITIAL_MAX_THREADS = 8
         const val AUTO_RATE_LIMITED_INITIAL_THREADS = 2
         const val AUTO_RATE_LIMITED_MAX_THREADS = 6
@@ -255,11 +279,25 @@ class SegmentedDownloadEngine(
         const val BUFFER_SIZE = 64 * 1024                 // 64 KB socket read buffer
         const val MAX_CHUNK_RETRIES = 5
         const val BASE_BACKOFF_MS = 1000L
+        internal const val SPEED_WINDOW_MS = 3000L
         private const val PROGRESS_INTERVAL_MS = 400L
         private const val CHUNK_SPEED_WINDOW_NS = 150_000_000L
         private const val SCALE_EVAL_TICKS = 2
         private const val SCALE_CLIMB_NUMERATOR = 108L
         private const val SCALE_CLIMB_DENOMINATOR = 100L
+        private val HTTP1_FALLBACK_STATUS_CODES = setOf(403, 421, 426, 505)
+
+        internal fun shouldFallbackFromHttp1ToH2(ioe: IOException): Boolean {
+            if (ioe is ChunkHttpException) {
+                return ioe.statusCode in HTTP1_FALLBACK_STATUS_CODES
+            }
+            var current: Throwable? = ioe
+            while (current != null) {
+                if (current is ProtocolException) return true
+                current = current.cause
+            }
+            return false
+        }
 
         /**
          * Computes exponential backoff (`1s, 2s, 4s, 8s, 16s`) for retry [attempt] (1-based),
@@ -330,11 +368,10 @@ class SegmentedDownloadEngine(
         }
 
         /**
-         * Sizes chunks and selects initial thread concurrency from measured [bandwidthBytesPerSec].
-         * - Slow links (< 256 KB/s) use fewer threads (1..2) and compact 512 KB+ chunks.
-         * - Moderate links (256 KB/s .. 5 MB/s) scale threads (2..8) and 1-4 MB chunks.
-         * - High-speed links (>= 5 MB/s) use up to [maxThreads] and larger 4-16 MB chunks,
-         *   while ensuring at least [targetThreads] chunks are available when remaining bytes permit.
+         * Sizes initial chunks and selects target thread concurrency from measured [bandwidthBytesPerSec].
+         * Creates at most [targetThreads] initial chunks (1..[maxThreads], capped at 16) when
+         * remaining bytes permit, letting [tryStealChunk] and [trySplitFastestSegment] handle
+         * dynamic fine-grained splitting without pre-slicing dozens of small requests.
          */
         fun planChunksForBandwidth(
             totalBytes: Long,
@@ -352,49 +389,24 @@ class SegmentedDownloadEngine(
                 val chunks = createInitialChunks(totalBytes, 1, startOffset, startingId)
                 return BandwidthChunkPlan(targetThreads = 1, chunkSizeBytes = remaining, chunks = chunks)
             }
-            if (bandwidthBytesPerSec <= 0L) {
-                val chunks = createInitialChunks(totalBytes, clampedMax, startOffset, startingId)
-                return BandwidthChunkPlan(
-                    targetThreads = chunks.size.coerceAtMost(clampedMax),
-                    chunkSizeBytes = chunks.firstOrNull()?.totalLength ?: remaining,
-                    chunks = chunks
-                )
-            }
 
             val maxBySize = (remaining / MIN_SPLIT_BYTES).toInt().coerceAtLeast(1)
-            val recommendedByBw = when {
-                bandwidthBytesPerSec < 256L * 1024L -> 2
-                bandwidthBytesPerSec < 1024L * 1024L -> 4
-                bandwidthBytesPerSec < 5L * 1024L * 1024L -> 8
-                else -> clampedMax
+            val recommendedByBw = if (bandwidthBytesPerSec <= 0L) {
+                clampedMax
+            } else {
+                when {
+                    bandwidthBytesPerSec < 256L * 1024L -> 2
+                    bandwidthBytesPerSec < 1024L * 1024L -> 4
+                    bandwidthBytesPerSec < 5L * 1024L * 1024L -> 8
+                    else -> clampedMax
+                }
             }
             val targetThreads = minOf(clampedMax, recommendedByBw, maxBySize).coerceAtLeast(1)
-
-            val idealForDuration = alignUp(bandwidthBytesPerSec * TARGET_CHUNK_DURATION_SEC)
-                .coerceIn(MIN_BANDWIDTH_CHUNK_BYTES, MAX_BANDWIDTH_CHUNK_BYTES)
-            val maxChunkToFillThreads = alignDown(remaining / targetThreads).coerceAtLeast(MIN_SPLIT_BYTES)
-            val minChunkForMaxCount = alignUp(remaining / MAX_PLANNED_CHUNKS).coerceAtLeast(MIN_BANDWIDTH_CHUNK_BYTES)
-            val chunkSize = minOf(idealForDuration, maxChunkToFillThreads)
-                .coerceAtLeast(minChunkForMaxCount)
-                .coerceAtMost(remaining)
-
-            val chunks = mutableListOf<ChunkSegment>()
-            var cursor = startOffset
-            var id = startingId
-            while (cursor < totalBytes) {
-                val remainingBytes = totalBytes - cursor
-                val end = if (remainingBytes <= chunkSize || remainingBytes - chunkSize < MIN_SPLIT_BYTES || chunks.size >= MAX_PLANNED_CHUNKS - 1) {
-                    totalBytes - 1L
-                } else {
-                    (cursor + chunkSize - 1L).coerceAtMost(totalBytes - 1L)
-                }
-                chunks += ChunkSegment(id = id++, startByte = cursor, endByte = end)
-                cursor = end + 1L
-            }
+            val chunks = createInitialChunks(totalBytes, targetThreads, startOffset, startingId)
 
             return BandwidthChunkPlan(
-                targetThreads = targetThreads.coerceAtMost(chunks.size.coerceAtLeast(1)),
-                chunkSizeBytes = chunkSize,
+                targetThreads = chunks.size.coerceAtLeast(1),
+                chunkSizeBytes = chunks.firstOrNull()?.totalLength ?: remaining,
                 chunks = chunks
             )
         }
@@ -548,6 +560,29 @@ class SegmentedDownloadEngine(
             autoBandwidthProbeThresholdBytes
         }
 
+        // Multi-segment range downloads use dedicated HTTP/1.1 connections per worker so requests
+        // do not coalesce onto a single HTTP/2 TCP socket, with seamless H2 fallback on strict hosts.
+        val useHttp1Workers = supportsRange &&
+            totalBytes > MIN_SPLIT_BYTES &&
+            activeClient.protocols != listOf(Protocol.HTTP_1_1)
+        val http1WorkerClient = if (useHttp1Workers) {
+            activeClient.newBuilder()
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .build()
+        } else {
+            null
+        }
+        val fallbackToH2 = AtomicBoolean(false)
+        val workerClientSelector: () -> Pair<OkHttpClient, Boolean> = {
+            val h1 = http1WorkerClient
+            if (h1 != null && !fallbackToH2.get()) {
+                h1 to false
+            } else {
+                activeClient to true
+            }
+        }
+        val onHttp1Fallback: () -> Unit = { fallbackToH2.set(true) }
+
         val chunkMutex = Mutex()
         val sessionBytes = AtomicLong(0L)
         val chunkSpeedsBps = ConcurrentHashMap<Int, Long>()
@@ -613,7 +648,8 @@ class SegmentedDownloadEngine(
 
             val probeStartNs = System.nanoTime()
             downloadChunkWithRetry(
-                activeClient = activeClient,
+                workerClientSelector = workerClientSelector,
+                onHttp1Fallback = onHttp1Fallback,
                 directUrl = directUrl,
                 headers = headers,
                 outputFile = outputFile,
@@ -730,7 +766,8 @@ class SegmentedDownloadEngine(
             val workerJobs = (0 until maxWorkers).map { workerIdx ->
                 launch(Dispatchers.IO) {
                     runWorkerLoop(
-                        activeClient = activeClient,
+                        workerClientSelector = workerClientSelector,
+                        onHttp1Fallback = onHttp1Fallback,
                         workerIndex = workerIdx,
                         directUrl = directUrl,
                         headers = headers,
@@ -763,7 +800,8 @@ class SegmentedDownloadEngine(
                 targetConcurrency.set(1)
                 withContext(Dispatchers.IO) {
                     runWorkerLoop(
-                        activeClient = activeClient,
+                        workerClientSelector = workerClientSelector,
+                        onHttp1Fallback = onHttp1Fallback,
                         workerIndex = 0,
                         directUrl = directUrl,
                         headers = headers,
@@ -833,7 +871,8 @@ class SegmentedDownloadEngine(
     }
 
     private suspend fun runWorkerLoop(
-        activeClient: OkHttpClient,
+        workerClientSelector: () -> Pair<OkHttpClient, Boolean>,
+        onHttp1Fallback: () -> Unit,
         workerIndex: Int,
         directUrl: String,
         headers: Map<String, String>,
@@ -898,7 +937,8 @@ class SegmentedDownloadEngine(
 
             try {
                 downloadChunkWithRetry(
-                    activeClient = activeClient,
+                    workerClientSelector = workerClientSelector,
+                    onHttp1Fallback = onHttp1Fallback,
                     directUrl = directUrl,
                     headers = headers,
                     outputFile = outputFile,
@@ -937,7 +977,8 @@ class SegmentedDownloadEngine(
     }
 
     private suspend fun downloadChunkWithRetry(
-        activeClient: OkHttpClient,
+        workerClientSelector: () -> Pair<OkHttpClient, Boolean>,
+        onHttp1Fallback: () -> Unit,
         directUrl: String,
         headers: Map<String, String>,
         outputFile: File,
@@ -961,6 +1002,7 @@ class SegmentedDownloadEngine(
     ) {
         var attempt = 0
         while (true) {
+            val (clientForAttempt, isFallbackClient) = workerClientSelector()
             try {
                 val currentState = chunkMutex.withLock {
                     chunkList.firstOrNull { it.id == assigned.id } ?: assigned
@@ -970,7 +1012,7 @@ class SegmentedDownloadEngine(
                     return
                 }
                 downloadChunk(
-                    activeClient = activeClient,
+                    activeClient = clientForAttempt,
                     directUrl = directUrl,
                     headers = headers,
                     outputFile = outputFile,
@@ -989,6 +1031,10 @@ class SegmentedDownloadEngine(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (ioe: IOException) {
+                if (!isFallbackClient && shouldFallbackFromHttp1ToH2(ioe)) {
+                    onHttp1Fallback()
+                    continue
+                }
                 val isNonRetryableHttp = ioe is ChunkHttpException && !ioe.isRetryable
                 if (ioe is ChunkHttpException && ioe.isThrottled) {
                     val cooldownMs = maxOf(THROTTLE_COOLDOWN_MS, ioe.retryAfterMs ?: 0L)
@@ -1233,8 +1279,10 @@ class SegmentedDownloadEngine(
 
                 val buffer = ByteArray(BUFFER_SIZE)
                 var downloaded = 0L
-                var lastTickMs = System.currentTimeMillis()
+                val startMs = System.currentTimeMillis()
+                var lastTickMs = startMs
                 var bytesSinceTick = 0L
+                val speedTracker = SlidingWindowSpeedTracker().apply { recordAndCompute(startMs, 0L) }
                 val limitBps = speedLimitKbPerSec * 1024L
                 var windowStartNs = System.nanoTime()
                 var windowBytes = 0L
@@ -1253,7 +1301,7 @@ class SegmentedDownloadEngine(
                         val now = System.currentTimeMillis()
                         val elapsed = now - lastTickMs
                         if (elapsed >= PROGRESS_INTERVAL_MS) {
-                            val speed = (bytesSinceTick * 1000L) / elapsed.coerceAtLeast(1L)
+                            val speed = speedTracker.recordAndCompute(now, downloaded)
                             bandwidthEstimator.recordSample(bytesSinceTick, elapsed * 1_000_000L)
                             val chunk = if (total > 0L) {
                                 listOf(ChunkSegment(0, 0L, total - 1L, downloaded, active = true))
@@ -1316,6 +1364,7 @@ class SegmentedDownloadEngine(
     ): Job = launch(Dispatchers.Default) {
         var lastSessionBytes = 0L
         var lastTimeMs = System.currentTimeMillis()
+        val speedTracker = SlidingWindowSpeedTracker().apply { recordAndCompute(lastTimeMs, 0L) }
         var baselineSpeedBps = 0L
         var baselineWorkers = targetConcurrency.get()
         var peakSpeedBps = 0L
@@ -1330,7 +1379,7 @@ class SegmentedDownloadEngine(
             val currentSessionBytes = sessionBytes.get()
             val deltaBytes = (currentSessionBytes - lastSessionBytes).coerceAtLeast(0L)
             val deltaMs = (now - lastTimeMs).coerceAtLeast(1L)
-            val speed = (deltaBytes * 1000L) / deltaMs
+            val speed = speedTracker.recordAndCompute(now, currentSessionBytes)
             lastSessionBytes = currentSessionBytes
             lastTimeMs = now
 

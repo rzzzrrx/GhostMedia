@@ -24,6 +24,7 @@ import com.ghostmedia.downloader.engine.download.ChunkHttpException
 import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
 import com.ghostmedia.downloader.engine.download.HostProfileTracker
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
+import com.ghostmedia.downloader.engine.download.SlidingWindowSpeedTracker
 import com.ghostmedia.downloader.engine.ffmpeg.FfmpegAudioConverter
 import com.ghostmedia.downloader.engine.network.BrowserHttpProfile
 import com.ghostmedia.downloader.engine.network.BrowserTlsSocketFactory
@@ -63,6 +64,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.Headers
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -994,6 +996,9 @@ class EngineUnitTest {
             val client = BrowserHttpProfile.createBrowserOkHttpClient(
                 userAgentProvider = { "Mozilla/5.0 Chrome/131.0.0.0 Test" }
             )
+            assertEquals(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1), client.protocols)
+            assertEquals(128, client.dispatcher.maxRequests)
+            assertEquals(32, client.dispatcher.maxRequestsPerHost)
             client.newCall(Request.Builder().url(server.url("/default")).get().build()).execute().use {
                 assertTrue(it.isSuccessful)
             }
@@ -1025,24 +1030,36 @@ class EngineUnitTest {
 
     @Test
     fun `auto bandwidth detection sizes chunks proportionally and probes before splitting`() = runTest {
+        assertEquals(8, SegmentedDownloadEngine.AUTO_MAX_THREADS)
+
         val totalSize = 200L * 1024L * 1024L
         val slowPlan = SegmentedDownloadEngine.planChunksForBandwidth(
             totalBytes = totalSize,
-            maxThreads = 8,
+            maxThreads = SegmentedDownloadEngine.AUTO_MAX_THREADS,
             bandwidthBytesPerSec = 128L * 1024L // 128 KB/s
         )
-        assertTrue(slowPlan.targetThreads <= 2)
+        assertEquals(2, slowPlan.targetThreads)
+        assertEquals(2, slowPlan.chunks.size)
         assertEquals(totalSize, slowPlan.chunks.sumOf { it.totalLength })
-        assertTrue(slowPlan.chunkSizeBytes <= 4L * 1024L * 1024L)
 
         val fastPlan = SegmentedDownloadEngine.planChunksForBandwidth(
             totalBytes = totalSize,
-            maxThreads = 8,
+            maxThreads = SegmentedDownloadEngine.AUTO_MAX_THREADS,
             bandwidthBytesPerSec = 20L * 1024L * 1024L // 20 MB/s
         )
         assertEquals(8, fastPlan.targetThreads)
+        assertEquals(8, fastPlan.chunks.size)
         assertEquals(totalSize, fastPlan.chunks.sumOf { it.totalLength })
         assertTrue(fastPlan.chunkSizeBytes >= 4L * 1024L * 1024L)
+
+        val manualPlan = SegmentedDownloadEngine.planChunksForBandwidth(
+            totalBytes = totalSize,
+            maxThreads = 16,
+            bandwidthBytesPerSec = 20L * 1024L * 1024L
+        )
+        assertEquals(16, manualPlan.targetThreads)
+        assertEquals(16, manualPlan.chunks.size)
+        assertEquals(totalSize, manualPlan.chunks.sumOf { it.totalLength })
 
         // End-to-end probe-then-plan download on a 2 MB file with 1 MB probe threshold
         val payload = ByteArray(2 * 1024 * 1024) { ((it * 41) and 0xFF).toByte() }
@@ -2997,6 +3014,147 @@ class EngineUnitTest {
             assertEquals(MediaStoreHelper.DEFAULT_AUDIO_RELATIVE_PATH, appPrivateAudioTarget.relativePath)
         } finally {
             tmpRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `segmented engine uses HTTP 1_1 worker client for range downloads and falls back to H2 client on 403 and 421`() = runTest {
+        val payload = ByteArray(1536 * 1024) { ((it * 33) and 0xFF).toByte() }
+        val recordedAddressProtocols = CopyOnWriteArrayList<List<Protocol>>()
+
+        val h2CapableClient = OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .addNetworkInterceptor(object : Interceptor {
+                override fun intercept(chain: Interceptor.Chain): Response {
+                    val addressProtocols = chain.connection()?.route()?.address?.protocols.orEmpty()
+                    recordedAddressProtocols.add(addressProtocols)
+                    val taggedReq = chain.request().newBuilder()
+                        .header("X-Worker-Protocols", addressProtocols.joinToString(",") { it.toString() })
+                        .build()
+                    return chain.proceed(taggedReq)
+                }
+            })
+            .build()
+
+        // 1. Healthy host: multi-segment range download uses HTTP_1_1-only worker client
+        val normalServer = MockWebServer()
+        normalServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range")!!.removePrefix("bytes=").split("-")
+                val start = range[0].toInt()
+                val end = range[1].toInt().coerceAtMost(payload.lastIndex)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+            }
+        }
+        normalServer.start()
+
+        val tmpDir = Files.createTempDirectory("ghost_h1_fallback_test").toFile()
+        try {
+            val outNormal = File(tmpDir, "normal.bin")
+            val engine = SegmentedDownloadEngine(h2CapableClient, backoffDelayFn = {})
+            engine.download(
+                directUrl = normalServer.url("/normal.bin").toString(),
+                headers = emptyMap(),
+                outputFile = outNormal,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                threadCount = 0,
+                existingChunks = emptyList()
+            ) {}
+
+            assertArrayEquals(payload, outNormal.readBytes())
+            assertTrue(recordedAddressProtocols.isNotEmpty())
+            assertTrue(recordedAddressProtocols.all { it == listOf(Protocol.HTTP_1_1) })
+            assertEquals(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1), h2CapableClient.protocols)
+
+            // 2. Strict H2 host rejecting HTTP/1.1 with 403 or 421 falls back to original H2-capable client
+            for (rejectCode in listOf(403, 421)) {
+                recordedAddressProtocols.clear()
+                val h2OnlyServer = MockWebServer()
+                h2OnlyServer.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val workerProtos = request.getHeader("X-Worker-Protocols").orEmpty()
+                        if (!workerProtos.contains("h2")) {
+                            return MockResponse().setResponseCode(rejectCode)
+                        }
+                        val range = request.getHeader("Range")!!.removePrefix("bytes=").split("-")
+                        val start = range[0].toInt()
+                        val end = range[1].toInt().coerceAtMost(payload.lastIndex)
+                        return MockResponse()
+                            .setResponseCode(206)
+                            .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                            .setBody(Buffer().write(payload.copyOfRange(start, end + 1)))
+                    }
+                }
+                h2OnlyServer.start()
+                try {
+                    val outFallback = File(tmpDir, "fallback_$rejectCode.bin")
+                    engine.download(
+                        directUrl = h2OnlyServer.url("/strict_$rejectCode.bin").toString(),
+                        headers = emptyMap(),
+                        outputFile = outFallback,
+                        totalBytes = payload.size.toLong(),
+                        supportsRange = true,
+                        threadCount = 4,
+                        existingChunks = emptyList()
+                    ) {}
+
+                    assertArrayEquals(payload, outFallback.readBytes())
+                    assertTrue(recordedAddressProtocols.any { it == listOf(Protocol.HTTP_1_1) })
+                    assertTrue(recordedAddressProtocols.any { it == listOf(Protocol.HTTP_2, Protocol.HTTP_1_1) })
+                    assertEquals(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1), recordedAddressProtocols.last())
+                } finally {
+                    h2OnlyServer.shutdown()
+                }
+            }
+        } finally {
+            normalServer.shutdown()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `sliding window speed tracker smooths samples over 3 seconds and final snapshot reports zero`() = runTest {
+        val tracker = SlidingWindowSpeedTracker(windowMs = 3000L)
+        assertEquals(0L, tracker.recordAndCompute(0L, 0L))
+        assertEquals(1_000_000L, tracker.recordAndCompute(400L, 400_000L))
+        assertEquals(1_500_000L, tracker.recordAndCompute(800L, 1_200_000L))
+        // A momentary 400 ms stall stays smoothed over the active window instead of dropping to 0
+        assertEquals(1_000_000L, tracker.recordAndCompute(1200L, 1_200_000L))
+        // At 3200 ms, sample (0, 0) is older than 3000 ms and pruned; oldest remaining is (400, 400_000)
+        assertEquals(1_000_000L, tracker.recordAndCompute(3200L, 3_200_000L))
+        // At 3600 ms, (400, 400_000) is pruned; oldest remaining is (800, 1_200_000)
+        assertEquals(714_285L, tracker.recordAndCompute(3600L, 3_200_000L))
+
+        val payload = ByteArray(1024 * 1024) { ((it * 7) and 0xFF).toByte() }
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(payload)))
+        server.start()
+
+        val tmpDir = Files.createTempDirectory("ghost_speed_zero_test").toFile()
+        try {
+            val outFile = File(tmpDir, "single.bin")
+            val snapshots = CopyOnWriteArrayList<DownloadProgressSnapshot>()
+            val engine = SegmentedDownloadEngine(OkHttpClient())
+            engine.download(
+                directUrl = server.url("/single.bin").toString(),
+                headers = emptyMap(),
+                outputFile = outFile,
+                totalBytes = -1L,
+                supportsRange = false,
+                threadCount = 1,
+                existingChunks = emptyList()
+            ) { snap -> snapshots.add(snap) }
+
+            assertArrayEquals(payload, outFile.readBytes())
+            assertTrue(snapshots.isNotEmpty())
+            assertEquals(0L, snapshots.last().speedBytesPerSec)
+        } finally {
+            server.shutdown()
+            tmpDir.deleteRecursively()
         }
     }
 }
