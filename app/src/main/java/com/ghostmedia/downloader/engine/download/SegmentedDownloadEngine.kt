@@ -183,7 +183,8 @@ class HostProfileTracker(
             "1fichier",
             "rapidgator",
             "nitroflare",
-            "krakenfiles"
+            "krakenfiles",
+            "bilivideo"
         )
 
         fun extractHost(url: String): String? =

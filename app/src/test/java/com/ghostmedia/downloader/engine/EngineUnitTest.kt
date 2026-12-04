@@ -364,8 +364,10 @@ class EngineUnitTest {
         assertTrue(flacArgs.contains("1"))
         assertFalse(flacArgs.contains("5"))
 
-        val copyExt = FfmpegAudioConverter.resolveOutputExtension(AudioFormat.COPY, "aac")
-        assertEquals("m4a", copyExt)
+        val m4aExt = FfmpegAudioConverter.resolveOutputExtension(AudioFormat.M4A, "aac")
+        assertEquals("m4a", m4aExt)
+        assertEquals(AudioFormat.M4A, AudioFormat.entries.first())
+        assertFalse(AudioFormat.entries.any { it.name == "COPY" })
     }
 
     @Test
@@ -385,7 +387,9 @@ class EngineUnitTest {
         assertEquals(DownloadCategory.VIDEOS, LinkResolver.classifyCategory("stream", "video/mp4"))
         assertEquals(DownloadCategory.MUSICS, LinkResolver.classifyCategory("track.mp3", null))
         assertEquals(DownloadCategory.MUSICS, LinkResolver.classifyCategory("voice.m4a", "audio/mp4"))
-        assertEquals(DownloadCategory.OTHERS, LinkResolver.classifyCategory("archive.zip", "application/zip"))
+        assertEquals(DownloadCategory.COMPRESSED, LinkResolver.classifyCategory("archive.zip", "application/zip"))
+        assertEquals(DownloadCategory.COMPRESSED, LinkResolver.classifyCategory("release.rar", null))
+        assertEquals(DownloadCategory.OTHERS, LinkResolver.classifyCategory("notes.pdf", "application/pdf"))
     }
 
     @Test
@@ -1756,9 +1760,10 @@ class EngineUnitTest {
             proxyUrl = null
         )
         assertTrue(directAutoOpts.any { it.first == "--force-ipv4" })
-        assertTrue(directAutoOpts.any { it.first == "--socket-timeout" && it.second == "10" })
-        assertTrue(directAutoOpts.any { it.first == "--retries" && it.second == "2" })
-        assertTrue(directAutoOpts.any { it.first == "--extractor-retries" && it.second == "1" })
+        assertTrue(directAutoOpts.any { it.first == "--socket-timeout" && it.second == "20" })
+        assertTrue(directAutoOpts.any { it.first == "--retries" && it.second == "3" })
+        assertTrue(directAutoOpts.any { it.first == "--fragment-retries" && it.second == "3" })
+        assertTrue(directAutoOpts.any { it.first == "--extractor-retries" && it.second == "3" })
         assertTrue(directAutoOpts.any { it.first == "--no-playlist" })
         assertFalse(directAutoOpts.any { it.first == "--yes-playlist" })
         assertTrue(directAutoOpts.any { it.first == "--proxy=" && it.second == null })
@@ -2159,6 +2164,7 @@ class EngineUnitTest {
             "https://bilibili.com/video/BV1v7yGzsEVi",
             "https://www.bilibili.tv/en/video/2048912345",
             "https://bilibili.tv/video/2048912345",
+            "https://www.biliintl.com/en/play/34613/341736",
             "https://b23.tv/BV1v7yGzsEVi",
             "https://bili2233.cn/abc123"
         )
@@ -2411,6 +2417,10 @@ class EngineUnitTest {
             YtDlpEngine.normalizeYtDlpUrl("https://m.bilibili.com/video/BV1XFypz2EbJ")
         )
         assertEquals(
+            "https://www.bilibili.com/video/BV1XFypz2EbJ",
+            YtDlpEngine.normalizeYtDlpUrl("https://www.bilibili.com/s/video/BV1XFypz2EbJ/?spm_id_from=333.1007")
+        )
+        assertEquals(
             "https://www.bilibili.tv/en/video/12345",
             YtDlpEngine.normalizeYtDlpUrl("https://www.bilibili.tv/en/video/12345")
         )
@@ -2573,7 +2583,36 @@ class EngineUnitTest {
         assertEquals("session=abc123", audioPlan.streams[0].headers["Cookie"])
         assertEquals("m4a", YtDlpEngine.resolveFinalExtension(audioPlan.streams, "bestaudio"))
 
-        // 2. Dual-stream Bilibili DASH (100026+30280, https+https)
+        // 2. Dual-stream Bilibili DASH (100026+30280, https+https) + automatic Referer/Origin on Bilibili CDN
+        val biliDashNoHeaderJson = """
+            {
+              "id": "BV1xx411c7mD",
+              "title": "Bilibili 1080P Auto Header",
+              "requested_formats": [
+                {
+                  "format_id": "100026",
+                  "ext": "m4s",
+                  "protocol": "https",
+                  "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/video.m4s",
+                  "vcodec": "avc1.640028",
+                  "acodec": "none"
+                },
+                {
+                  "format_id": "30280",
+                  "ext": "m4s",
+                  "protocol": "https",
+                  "url": "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/audio.m4s",
+                  "vcodec": "none",
+                  "acodec": "mp4a.40.2"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedAutoHdr = YtDlpEngine.parseFastPathJson(biliDashNoHeaderJson) as YtDlpJsonParseResult.Eligible
+        assertEquals("https://www.bilibili.com/", parsedAutoHdr.plan.streams[0].headers["Referer"])
+        assertEquals("https://www.bilibili.com", parsedAutoHdr.plan.streams[0].headers["Origin"])
+        assertNotNull(parsedAutoHdr.plan.streams[0].headers["User-Agent"])
+
         val biliDashJson = """
             {
               "id": "BV1xx411c7mD",
@@ -2782,12 +2821,14 @@ class EngineUnitTest {
             assertTrue(capturedHeaders.any { it.first == "/audio.m4s" && it.second == "https://www.bilibili.com/video/BV1fastpath" && it.third == "FastPathUA/1.0" })
             assertTrue(capturedCookies.all { it == "SESSDATA=ghost123" })
 
-            // Remuxer called with -y -i <video> -i <audio> -c copy <output.mp4>
+            // Remuxer called with -y -i <video> -i <audio> -c copy -movflags +faststart <output.mp4>
             assertEquals(1, remuxInvocations.size)
             val remuxArgs = remuxInvocations[0]
             assertEquals("-y", remuxArgs[0])
             assertEquals("-c", remuxArgs[5])
             assertEquals("copy", remuxArgs[6])
+            assertTrue(remuxArgs.contains("-movflags"))
+            assertTrue(remuxArgs.contains("+faststart"))
             assertTrue(remuxArgs.last().endsWith("Fast_ Path_Test.mp4"))
 
             // Monotonic progress across 2 streams
@@ -2930,10 +2971,12 @@ class EngineUnitTest {
         val tmpRoot = Files.createTempDirectory("ghost_folder_helper").toFile()
         try {
             val downloadVideosDir = File(tmpRoot, "Download/GhostMedia/Videos").apply { mkdirs() }
-            val musicDir = File(tmpRoot, "Music/GhostMedia").apply { mkdirs() }
+            val convertedDir = File(tmpRoot, "Download/GhostMedia/Converted").apply { mkdirs() }
+            val compressedDir = File(tmpRoot, "Download/GhostMedia/Compressed").apply { mkdirs() }
 
             val existingVideo = File(downloadVideosDir, "clip.mp4").apply { writeText("video") }
-            val convertedAudio = File(musicDir, "clip.mp3").apply { writeText("audio") }
+            val convertedAudio = File(convertedDir, "clip.m4a").apply { writeText("audio") }
+            val existingZip = File(compressedDir, "bundle.zip").apply { writeText("zip") }
 
             // 1. Existing file with custom SAF tree URI preserves customTreeUri
             val customSafTask = DownloadTaskEntity(
@@ -2948,7 +2991,7 @@ class EngineUnitTest {
             assertEquals("content://com.android.externalstorage.documents/tree/primary%3ADownload%2FCustom", customTarget.customTreeUri)
             assertEquals("Download/GhostMedia/Videos", customTarget.relativePath)
 
-            // 2. Video converted to audio and original video removed -> opens Music/GhostMedia
+            // 2. Video converted to audio and original video removed -> opens Download/GhostMedia/Converted
             val deletedVideoFile = File(downloadVideosDir, "removed_video.mp4")
             val convertedOnlyTask = DownloadTaskEntity(
                 id = "t2",
@@ -2961,8 +3004,8 @@ class EngineUnitTest {
             )
             val convertedTarget = MediaStoreHelper.resolveTaskFolderTarget(convertedOnlyTask, storageRoot = tmpRoot)
             assertNull(convertedTarget.customTreeUri)
-            assertEquals("Music/GhostMedia", convertedTarget.relativePath)
-            assertEquals(musicDir.absolutePath, convertedTarget.fallbackDir?.absolutePath)
+            assertEquals("Download/GhostMedia/Converted", convertedTarget.relativePath)
+            assertEquals(convertedDir.absolutePath, convertedTarget.fallbackDir?.absolutePath)
 
             val audioCandidates = MediaStoreHelper.selectAudioUriCandidates(
                 MediaStoreHelper.parseExportedUris(convertedOnlyTask.exportedUrisJson),
@@ -2982,9 +3025,10 @@ class EngineUnitTest {
             assertEquals("Download/GhostMedia/Videos", deletedTarget.relativePath)
             assertEquals("primary:Download/GhostMedia", MediaStoreHelper.buildPrimaryExternalDocumentId("Download/GhostMedia"))
 
-            // 4. Scoped Android/data and Android/obb paths fall back to public GhostMedia export folders
+            // 4. Scoped Android/data and Android/obb paths fall back to category-specific public GhostMedia folders
             val appPrivateVideoDir = File(tmpRoot, "Android/data/com.ghostmedia.downloader/files/Download/GhostMedia/Videos").apply { mkdirs() }
-            val appPrivateAudioDir = File(tmpRoot, "android/data/com.ghostmedia.downloader/files/Music/GhostMediaAudio").apply { mkdirs() }
+            val appPrivateCompressedDir = File(tmpRoot, "Android/data/com.ghostmedia.downloader/files/Download/GhostMedia/Compressed").apply { mkdirs() }
+            val appPrivateAudioDir = File(tmpRoot, "android/data/com.ghostmedia.downloader/files/Download/GhostMedia/Converted").apply { mkdirs() }
             val appPrivateObbDir = File(tmpRoot, "Android/obb/com.ghostmedia.downloader").apply { mkdirs() }
             assertNull(MediaStoreHelper.extractRelativePathFromFile(appPrivateVideoDir, storageRoot = tmpRoot))
             assertNull(MediaStoreHelper.extractRelativePathFromFile(appPrivateAudioDir, storageRoot = tmpRoot))
@@ -2999,9 +3043,29 @@ class EngineUnitTest {
                 outputFilePath = appPrivateVideo.absolutePath
             )
             val appPrivateVideoTarget = MediaStoreHelper.resolveTaskFolderTarget(appPrivateVideoTask, storageRoot = tmpRoot)
-            assertEquals(MediaStoreHelper.DEFAULT_DOWNLOAD_RELATIVE_PATH, appPrivateVideoTarget.relativePath)
+            assertEquals("Download/GhostMedia/Videos", appPrivateVideoTarget.relativePath)
 
-            val appPrivateAudio = File(appPrivateAudioDir, "private.mp3").apply { writeText("audio") }
+            val appPrivateZip = File(appPrivateCompressedDir, "pack.zip").apply { writeText("zip") }
+            val appPrivateZipTask = DownloadTaskEntity(
+                id = "t4b",
+                originalUrl = "https://example.com/pack.zip",
+                fileName = "pack.zip",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = appPrivateZip.absolutePath
+            )
+            val appPrivateZipTarget = MediaStoreHelper.resolveTaskFolderTarget(appPrivateZipTask, storageRoot = tmpRoot)
+            assertEquals("Download/GhostMedia/Compressed", appPrivateZipTarget.relativePath)
+
+            val publicZipTask = DownloadTaskEntity(
+                id = "t4c",
+                originalUrl = "https://example.com/bundle.zip",
+                fileName = "bundle.zip",
+                status = DownloadStatus.COMPLETED,
+                outputFilePath = existingZip.absolutePath
+            )
+            assertEquals("Download/GhostMedia/Compressed", MediaStoreHelper.resolveTaskFolderTarget(publicZipTask, storageRoot = tmpRoot).relativePath)
+
+            val appPrivateAudio = File(appPrivateAudioDir, "private.m4a").apply { writeText("audio") }
             val appPrivateConvertedTask = DownloadTaskEntity(
                 id = "t5",
                 originalUrl = "https://example.com/private.mp4",
@@ -3012,6 +3076,7 @@ class EngineUnitTest {
             )
             val appPrivateAudioTarget = MediaStoreHelper.resolveTaskFolderTarget(appPrivateConvertedTask, storageRoot = tmpRoot)
             assertEquals(MediaStoreHelper.DEFAULT_AUDIO_RELATIVE_PATH, appPrivateAudioTarget.relativePath)
+            assertEquals("Download/GhostMedia/Converted", appPrivateAudioTarget.relativePath)
         } finally {
             tmpRoot.deleteRecursively()
         }
@@ -3154,6 +3219,65 @@ class EngineUnitTest {
             assertEquals(0L, snapshots.last().speedBytesPerSec)
         } finally {
             server.shutdown()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `yt-dlp fast-path client strips BrowserHeaderInterceptor, prefers IPv4 DNS, and falls back on JSON timeout`() = runTest {
+        val context = mockk<android.content.Context>(relaxed = true)
+        val browserClient = BrowserHttpProfile.createBrowserOkHttpClient()
+        val segEngine = SegmentedDownloadEngine(browserClient, backoffDelayFn = {})
+        val engine = YtDlpEngine(
+            context = context,
+            httpClient = browserClient,
+            segmentedEngine = segEngine
+        )
+
+        val fastClient = engine.buildFastPathHttpClient(proxyUrl = null, httpClientOverride = browserClient)
+        assertFalse(fastClient.interceptors.any { it is com.ghostmedia.downloader.engine.network.BrowserHeaderInterceptor })
+        assertFalse(fastClient.dns == Dns.SYSTEM)
+
+        val tmpDir = Files.createTempDirectory("ghost_yt_json_timeout_fallback").toFile()
+        try {
+            val timeoutGate = CountDownLatch(1)
+            val cmds = CopyOnWriteArrayList<List<String>>()
+            val fallbackEngine = YtDlpEngine(
+                context = context,
+                resolutionTimeoutMs = 80L,
+                segmentedEngine = segEngine,
+                requestExecutor = { req, _, callback ->
+                    val cmd = req.buildCommand()
+                    cmds.add(cmd)
+                    if (cmd.contains("--dump-single-json")) {
+                        timeoutGate.await(5, TimeUnit.SECONDS)
+                        YtDlpExecResult(out = "", err = "", exitCode = 1)
+                    } else {
+                        val outIdx = cmd.indexOf("-o")
+                        val stage = File(cmd[outIdx + 1]).parentFile!!
+                        val outFile = File(stage, "Recovered Bilibili.mp4").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+                        callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
+                        YtDlpExecResult(out = "", err = "", exitCode = 0)
+                    }
+                },
+                processDestroyer = {
+                    timeoutGate.countDown()
+                    true
+                },
+                versionProvider = { "2026.11.25" }
+            )
+
+            val res = fallbackEngine.download(
+                taskId = "bili_timeout_fallback",
+                originalUrl = "https://www.bilibili.com/video/BV1XFypz2EbJ",
+                stagingDir = tmpDir
+            ) {}
+
+            assertEquals(2, cmds.size)
+            assertTrue(cmds[0].contains("--dump-single-json"))
+            assertFalse(cmds[1].contains("--dump-single-json"))
+            assertEquals("Recovered Bilibili.mp4", res.primaryFile.name)
+        } finally {
             tmpDir.deleteRecursively()
         }
     }

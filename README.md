@@ -16,7 +16,7 @@ An Android Kotlin + Jetpack Compose download manager with built-in offline **FFm
   - Opens a 1DM-style **Add Download Grabber** dialog to configure filename, thread count (1–16), and auto-convert settings before starting or queuing.
 - **Built-in Offline FFmpeg Studio** (`FfmpegAudioConverter`):
   - Powered by `dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.9` (SDK 35 & 16 KB page size compatible).
-  - Auto-converts finished video downloads or manually converts any local storage video into **MP3**, **M4A (AAC)**, **OPUS**, **FLAC**, **WAV**, or lossless **Copy Audio Stream**, and publishes outputs to `Music/GhostMedia` via `MediaStore`.
+  - Auto-converts finished video downloads or manually converts any local storage video into **M4A (AAC)** (default), **MP3**, **OPUS**, **FLAC**, or **WAV**, and publishes outputs to `Download/GhostMedia/Converted` via `MediaStore`.
 
 ## Build & CI
 

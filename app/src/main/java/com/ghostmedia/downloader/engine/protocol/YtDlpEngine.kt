@@ -11,6 +11,7 @@ import com.ghostmedia.downloader.engine.FailureCategory
 import com.ghostmedia.downloader.engine.LinkResolutionException
 import com.ghostmedia.downloader.engine.download.DownloadProgressSnapshot
 import com.ghostmedia.downloader.engine.download.SegmentedDownloadEngine
+import com.ghostmedia.downloader.engine.network.BrowserHeaderInterceptor
 import com.ghostmedia.downloader.engine.network.ProxySupport
 import com.ghostmedia.downloader.engine.network.ProxyUriParser
 import com.ghostmedia.downloader.engine.resolver.LinkResolver
@@ -42,8 +43,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -371,13 +375,11 @@ class YtDlpEngine(
             }
 
             if (timedOut.get()) {
-                val msg = buildFailureMessage(
-                    fallback = "Timed out while resolving stream (${resolutionTimeoutMs / 1000L}s)",
-                    stderr = execResult.err,
-                    capturedLines = capturedLines,
-                    ytdlpVersion = getActiveVersion()
+                logger(
+                    false,
+                    "WARNING: [$jsonProcessId] --dump-single-json timed out after ${resolutionTimeoutMs}ms; falling back to native yt-dlp"
                 )
-                throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "yt-dlp", msg)
+                return null
             }
 
             if (execResult.exitCode != 0) {
@@ -388,7 +390,7 @@ class YtDlpEngine(
                 return null
             }
 
-            val parseResult = parseFastPathJson(execResult.out)
+            val parseResult = parseFastPathJson(execResult.out, sourceUrl = effectiveUrl)
             val plan = when (parseResult) {
                 is YtDlpJsonParseResult.Ineligible -> {
                     logger(
@@ -406,17 +408,16 @@ class YtDlpEngine(
                 onTitleDiscovered("$baseName.$targetExt")
             }
 
-            val explicitProxyClient = if (httpClientOverride == null && !proxyUrl.isNullOrBlank()) {
-                buildProxiedHttpClient(proxyUrl)
-            } else {
-                null
-            }
-            val engineClientOverride = httpClientOverride ?: explicitProxyClient
-            val probeClient = engineClientOverride ?: httpClient ?: defaultRedirectHttpClient
+            // Use an IPv4-first OkHttpClient without BrowserHeaderInterceptor so Bilibili's IPv4-bound
+            // signed CDN URLs (uipk=5&oi=<ipv4>) and yt-dlp's exact http_headers never trigger 403.
+            val fastPathClient = buildFastPathHttpClient(
+                proxyUrl = proxyUrl,
+                httpClientOverride = httpClientOverride
+            )
             val probeFn = streamProbe ?: { url, hdrs, client -> probeHttpStream(url, hdrs, client) }
 
             val probes = plan.streams.map { stream ->
-                val probed = probeFn(stream.url, stream.headers, probeClient)
+                val probed = probeFn(stream.url, stream.headers, fastPathClient)
                 val downloadTotal = when {
                     probed.totalBytes > 0L -> probed.totalBytes
                     stream.exactFilesize != null && stream.exactFilesize > 0L -> stream.exactFilesize
@@ -431,8 +432,10 @@ class YtDlpEngine(
 
             onDownloadStarted()
 
+            val isBilibiliSource = LinkResolver.isBilibiliUrl(effectiveUrl) ||
+                plan.streams.any { isBilibiliCdnUrl(it.url) }
             val effectiveThreads = if (threadCount <= 0) {
-                DEFAULT_FAST_PATH_THREADS
+                if (isBilibiliSource) DEFAULT_BILIBILI_FAST_PATH_THREADS else DEFAULT_FAST_PATH_THREADS
             } else {
                 threadCount.coerceIn(1, 16)
             }
@@ -462,7 +465,7 @@ class YtDlpEngine(
                     threadCount = effectiveThreads,
                     existingChunks = emptyList(),
                     speedLimitKbPerSec = speedLimitKbPerSec,
-                    httpClientOverride = engineClientOverride
+                    httpClientOverride = fastPathClient
                 ) { snap ->
                     val snapshotToEmit = synchronized(progressLock) {
                         streamDownloaded[idx] = maxOf(streamDownloaded[idx], snap.downloadedBytes)
@@ -571,21 +574,16 @@ class YtDlpEngine(
         } catch (ce: CancellationException) {
             cleanupTempFiles(tempFiles, stagingDir)
             if (timedOut.get()) {
-                val msg = buildFailureMessage(
-                    fallback = "Timed out while resolving stream (${resolutionTimeoutMs / 1000L}s)",
-                    stderr = "",
-                    capturedLines = capturedLines,
-                    ytdlpVersion = getActiveVersion()
+                logger(
+                    false,
+                    "WARNING: [$jsonProcessId] Fast path timed out; falling back to native yt-dlp"
                 )
-                throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "yt-dlp", msg, ce)
+                return null
             }
             logger(false, "[$jsonProcessId] Fast path cancelled by user/task")
             throw ce
         } catch (lre: LinkResolutionException) {
             cleanupTempFiles(tempFiles, stagingDir)
-            if (timedOut.get()) {
-                throw lre
-            }
             logger(
                 false,
                 "WARNING: [$jsonProcessId] Fast path failed (${lre.message}); falling back to native yt-dlp"
@@ -641,13 +639,20 @@ class YtDlpEngine(
 
         val (videoFile, audioFile) = orderVideoAndAudioFiles(streams, streamFiles)
         tempFiles.add(finalFile)
-        val args = listOf(
-            "-y",
-            "-i", videoFile.absolutePath,
-            "-i", audioFile.absolutePath,
-            "-c", "copy",
-            finalFile.absolutePath
-        )
+        val args = buildList {
+            add("-y")
+            add("-i")
+            add(videoFile.absolutePath)
+            add("-i")
+            add(audioFile.absolutePath)
+            add("-c")
+            add("copy")
+            if (targetExt.equals("mp4", ignoreCase = true)) {
+                add("-movflags")
+                add("+faststart")
+            }
+            add(finalFile.absolutePath)
+        }
         val remux = runRemux(taskId, args)
         if (!remux.success || !finalFile.exists() || finalFile.length() <= 0L) {
             throw IOException(remux.errorMessage ?: "FFmpeg remux failed while merging streams")
@@ -738,13 +743,34 @@ class YtDlpEngine(
         }
     }
 
-    private fun buildProxiedHttpClient(proxyUrl: String): OkHttpClient? {
-        val proxyConfig = ProxyUriParser.parseProxyString(proxyUrl) ?: return null
-        if (!proxyConfig.isExplicitProxy) return null
-        val base = httpClient ?: defaultRedirectHttpClient
-        val builder = base.newBuilder()
-        ProxySupport.applyProxyToOkHttpBuilder(builder, proxyConfig)
-        return builder.build()
+    internal fun buildFastPathHttpClient(
+        proxyUrl: String?,
+        httpClientOverride: OkHttpClient?
+    ): OkHttpClient {
+        if (!proxyUrl.isNullOrBlank()) {
+            val proxyConfig = ProxyUriParser.parseProxyString(proxyUrl)
+            if (proxyConfig != null && proxyConfig.isExplicitProxy) {
+                val builder = defaultFastPathHttpClient.newBuilder()
+                ProxySupport.applyProxyToOkHttpBuilder(builder, proxyConfig)
+                return builder.build()
+            }
+        }
+        if (httpClientOverride != null) {
+            val hasBrowserInterceptor = httpClientOverride.interceptors.any { it is BrowserHeaderInterceptor }
+            val needsIpv4Dns = httpClientOverride.dns == Dns.SYSTEM
+            if (!hasBrowserInterceptor && !needsIpv4Dns) {
+                return httpClientOverride
+            }
+            return httpClientOverride.newBuilder().apply {
+                if (hasBrowserInterceptor) {
+                    interceptors().removeAll { it is BrowserHeaderInterceptor }
+                }
+                if (needsIpv4Dns) {
+                    dns(ipv4FirstDns)
+                }
+            }.build()
+        }
+        return defaultFastPathHttpClient
     }
 
     private suspend fun runNativeYtDlp(
@@ -1087,11 +1113,14 @@ class YtDlpEngine(
         const val LOG_TAG = "YT_RESOLVE"
         internal const val DEFAULT_CONCURRENT_FRAGMENTS = 4
         internal const val DEFAULT_FAST_PATH_THREADS = 8
+        internal const val DEFAULT_BILIBILI_FAST_PATH_THREADS = 4
         internal const val DEFAULT_RESOLUTION_TIMEOUT_MS = 60_000L
         private const val MAX_CAPTURED_LOG_LINES = 80
-        private const val MAX_SHORT_LINK_HOPS = 3
+        private const val MAX_SHORT_LINK_HOPS = 4
         private const val SHORT_LINK_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val BILIBILI_DEFAULT_REFERER = "https://www.bilibili.com/"
+        private const val BILIBILI_DEFAULT_ORIGIN = "https://www.bilibili.com"
 
         private val fastPathJson = Json {
             ignoreUnknownKeys = true
@@ -1113,7 +1142,11 @@ class YtDlpEngine(
         private val BILIBILI_CANONICAL_HOSTS = setOf("bilibili.com", "www.bilibili.com", "m.bilibili.com")
         private val BILIBILI_SHORT_HOSTS = setOf("bili2233.cn", "b23.tv")
         private val BILIBILI_LANG_VIDEO_PREFIX_REGEX = Regex(
-            """^/[A-Za-z]{2,4}(?:-[A-Za-z0-9]{2,8})*(?=/video(?:/|$))""",
+            """^/[A-Za-z]{1,4}(?:-[A-Za-z0-9]{2,8})*(?=/video(?:/|$))""",
+            RegexOption.IGNORE_CASE
+        )
+        private val BILIBILI_HTML_REDIRECT_REGEX = Regex(
+            """https?://(?:www\.|m\.)?(?:bilibili\.com|bilibili\.tv|biliintl\.com)/[^\s"'<>\\]+""",
             RegexOption.IGNORE_CASE
         )
         private val BILIBILI_TRACKING_PARAMS = setOf(
@@ -1124,14 +1157,31 @@ class YtDlpEngine(
             "refer_from", "launch_id", "csource", "seid", "from", "trackid",
             "jump_opus"
         )
+        private val ipv4FirstDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val addresses = Dns.SYSTEM.lookup(hostname)
+                return addresses.filterIsInstance<Inet4Address>().ifEmpty { addresses }
+            }
+        }
         private val defaultRedirectHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
-                .dns(object : Dns {
-                    override fun lookup(hostname: String): List<InetAddress> {
-                        val addresses = Dns.SYSTEM.lookup(hostname)
-                        return addresses.filterIsInstance<Inet4Address>().ifEmpty { addresses }
-                    }
-                })
+                .dns(ipv4FirstDns)
+                .build()
+        }
+        internal val defaultFastPathHttpClient: OkHttpClient by lazy {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 128
+                maxRequestsPerHost = 32
+            }
+            OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .dns(ipv4FirstDns)
+                .connectTimeout(25, TimeUnit.SECONDS)
+                .readTimeout(45, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
                 .build()
         }
         private val BARE_CLASS_NAME_REGEX = Regex("""^[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)+$""")
@@ -1165,9 +1215,11 @@ class YtDlpEngine(
             selectedQualityId?.trim().equals(YtDlpQualityPreset.AUDIO_ONLY.id, ignoreCase = true)
 
         fun placeholderTitleForUrl(rawUrl: String): String {
-            val host = runCatching { URI(rawUrl.trim()).host?.lowercase().orEmpty() }.getOrDefault("")
+            val host = runCatching { URI(rawUrl.trim()).host?.lowercase().orEmpty() }
+                .getOrDefault("")
+                .ifBlank { LinkResolver.extractNormalizedHost(rawUrl).orEmpty() }
             return when {
-                host.contains("bilibili") || host.contains("b23.tv") || host.contains("bili2233.cn") -> "Bilibili Video"
+                host.contains("bilibili") || host.contains("biliintl") || host.contains("b23.tv") || host.contains("bili2233.cn") -> "Bilibili Video"
                 host.contains("youtube") || host.contains("youtu.be") -> "YouTube Video"
                 else -> "Video Download"
             }
@@ -1202,8 +1254,8 @@ class YtDlpEngine(
             add("--ignore-config" to null)
             add("--no-playlist" to null)
             add("--force-ipv4" to null)
-            add("--socket-timeout" to "10")
-            add("--extractor-retries" to "1")
+            add("--socket-timeout" to "20")
+            add("--extractor-retries" to "3")
 
             val trimmedProxy = proxyUrl?.trim().orEmpty()
             if (trimmedProxy.isNotEmpty()) {
@@ -1239,9 +1291,10 @@ class YtDlpEngine(
             add("--ignore-config" to null)
             add("--newline" to null)
             add("--force-ipv4" to null)
-            add("--socket-timeout" to "10")
-            add("--retries" to "2")
-            add("--extractor-retries" to "1")
+            add("--socket-timeout" to "20")
+            add("--retries" to "3")
+            add("--fragment-retries" to "3")
+            add("--extractor-retries" to "3")
 
             val concurrentFragments = if (threadCount <= 0) {
                 DEFAULT_CONCURRENT_FRAGMENTS
@@ -1359,7 +1412,16 @@ class YtDlpEngine(
             }
         }
 
-        internal fun parseFastPathJson(rawJson: String): YtDlpJsonParseResult {
+        internal fun isBilibiliCdnUrl(url: String): Boolean {
+            val host = LinkResolver.extractNormalizedHost(url) ?: return false
+            return host.endsWith("bilivideo.com") ||
+                host.endsWith("bilivideo.cn") ||
+                host.endsWith("hdslb.com") ||
+                host.endsWith("biliapi.net") ||
+                (host.endsWith("akamaized.net") && url.contains("/upgcxcode/", ignoreCase = true))
+        }
+
+        internal fun parseFastPathJson(rawJson: String, sourceUrl: String? = null): YtDlpJsonParseResult {
             val trimmed = rawJson.trim()
             if (trimmed.isEmpty()) {
                 return YtDlpJsonParseResult.Ineligible("Empty JSON output")
@@ -1440,11 +1502,26 @@ class YtDlpEngine(
                 val streamHeaders = extractJsonHeaders(streamObj["http_headers"])
                 val streamCookies = streamObj["cookies"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
                     ?: rootCookies
-                val mergedHeaders = LinkedHashMap<String, String>(rootHeaders.size + streamHeaders.size + 1).apply {
+                val webpageUrl = root["webpage_url"]?.jsonPrimitive?.contentOrNull?.trim()
+                val isBilibiliStream = isBilibiliCdnUrl(url) ||
+                    (!sourceUrl.isNullOrBlank() && LinkResolver.isBilibiliUrl(sourceUrl)) ||
+                    (!webpageUrl.isNullOrBlank() && LinkResolver.isBilibiliUrl(webpageUrl))
+                val mergedHeaders = LinkedHashMap<String, String>(rootHeaders.size + streamHeaders.size + 3).apply {
                     putAll(rootHeaders)
                     putAll(streamHeaders)
                     if (!streamCookies.isNullOrBlank() && keys.none { it.equals("Cookie", ignoreCase = true) }) {
                         put("Cookie", streamCookies)
+                    }
+                    if (isBilibiliStream) {
+                        if (keys.none { it.equals("Referer", ignoreCase = true) }) {
+                            put("Referer", BILIBILI_DEFAULT_REFERER)
+                        }
+                        if (keys.none { it.equals("Origin", ignoreCase = true) }) {
+                            put("Origin", BILIBILI_DEFAULT_ORIGIN)
+                        }
+                        if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                            put("User-Agent", SHORT_LINK_USER_AGENT)
+                        }
                     }
                 }
 
@@ -1690,11 +1767,16 @@ class YtDlpEngine(
             val ytNormalized = normalizeYouTubeUrl(trimmed)
             if (ytNormalized != trimmed) return ytNormalized
 
-            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
-            val rawHost = uri.host?.lowercase() ?: return trimmed
+            val parsedUri = runCatching { URI(trimmed) }.getOrNull()
+            val fallbackHttpUrl = if (parsedUri == null) trimmed.toHttpUrlOrNull() else null
+            val rawHost = parsedUri?.host?.lowercase()
+                ?: fallbackHttpUrl?.host?.lowercase()
+                ?: return trimmed
             if (rawHost !in BILIBILI_CANONICAL_HOSTS) return trimmed
 
-            val rawPath = uri.rawPath.orEmpty()
+            val rawPath = parsedUri?.rawPath
+                ?: fallbackHttpUrl?.encodedPath
+                ?: ""
             val strippedLangPath = BILIBILI_LANG_VIDEO_PREFIX_REGEX.replaceFirst(rawPath, "")
             val isVideoPath = strippedLangPath.startsWith("/video/", ignoreCase = true) ||
                 strippedLangPath.equals("/video", ignoreCase = true)
@@ -1704,7 +1786,9 @@ class YtDlpEngine(
                 strippedLangPath
             }
 
-            val rawQuery = uri.rawQuery.orEmpty()
+            val rawQuery = parsedUri?.rawQuery
+                ?: fallbackHttpUrl?.encodedQuery
+                ?: ""
             val keptParams = if (rawQuery.isBlank()) {
                 emptyList()
             } else {
@@ -1726,8 +1810,14 @@ class YtDlpEngine(
             }
 
             val queryStr = if (keptParams.isNotEmpty()) "?${keptParams.joinToString("&")}" else ""
-            val fragment = uri.rawFragment?.takeIf { it.isNotBlank() }?.let { "#$it" }.orEmpty()
-            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            val fragment = (parsedUri?.rawFragment ?: fallbackHttpUrl?.encodedFragment)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { "#$it" }
+                .orEmpty()
+            val explicitPort = parsedUri?.port ?: fallbackHttpUrl?.port?.takeIf {
+                (fallbackHttpUrl.scheme == "https" && it != 443) || (fallbackHttpUrl.scheme == "http" && it != 80)
+            } ?: -1
+            val portPart = if (explicitPort > 0) ":$explicitPort" else ""
             return "https://www.bilibili.com$portPart$normalizedPath$queryStr$fragment"
         }
 
@@ -1782,12 +1872,23 @@ class YtDlpEngine(
                         val getReq = Request.Builder()
                             .url(current)
                             .header("User-Agent", SHORT_LINK_USER_AGENT)
+                            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                             .get()
                             .build()
                         noFollowClient.newCall(getReq).execute().use { resp ->
                             baseHttpUrl = resp.request.url
                             if (resp.code in 300..399) {
                                 location = resp.header("Location")?.trim()?.takeIf { it.isNotEmpty() }
+                            } else if (resp.isSuccessful) {
+                                val snippet = runCatching {
+                                    resp.body?.source()?.let { src ->
+                                        src.request(16_384L)
+                                        src.buffer.clone().readUtf8(minOf(src.buffer.size, 16_384L))
+                                    }
+                                }.getOrNull()
+                                if (!snippet.isNullOrBlank()) {
+                                    location = BILIBILI_HTML_REDIRECT_REGEX.find(snippet)?.value
+                                }
                             }
                         }
                     }

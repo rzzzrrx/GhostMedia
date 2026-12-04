@@ -111,20 +111,10 @@ class FfmpegAudioConverter {
     }
 
     companion object {
-        fun resolveOutputExtension(format: AudioFormat, sourceAudioCodec: String?): String {
-            if (format != AudioFormat.COPY) return format.extension
-            return when (sourceAudioCodec?.lowercase()) {
-                "aac" -> "m4a"
-                "mp3" -> "mp3"
-                "opus" -> "opus"
-                "vorbis" -> "ogg"
-                "flac" -> "flac"
-                else -> "mka"
-            }
-        }
+        fun resolveOutputExtension(format: AudioFormat, sourceAudioCodec: String? = null): String =
+            format.extension
 
         fun canStreamCopy(format: AudioFormat, sourceAudioCodec: String?): Boolean {
-            if (format == AudioFormat.COPY) return true
             val codec = sourceAudioCodec?.lowercase()?.trim() ?: return false
             return when (format) {
                 AudioFormat.M4A -> codec == "aac"
@@ -132,7 +122,6 @@ class FfmpegAudioConverter {
                 AudioFormat.OPUS -> codec == "opus"
                 AudioFormat.FLAC -> codec == "flac"
                 AudioFormat.WAV -> codec == "pcm_s16le"
-                AudioFormat.COPY -> true
             }
         }
 
@@ -168,9 +157,6 @@ class FfmpegAudioConverter {
                     }
                     AudioFormat.WAV -> {
                         args += listOf("-c:a", "pcm_s16le")
-                    }
-                    AudioFormat.COPY -> {
-                        args += listOf("-c:a", "copy")
                     }
                 }
             }

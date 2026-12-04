@@ -103,6 +103,7 @@ data class ProtocolDownloadConfig(
 enum class DownloadCategory(val folderName: String) {
     VIDEOS("Videos"),
     MUSICS("Musics"),
+    COMPRESSED("Compressed"),
     OTHERS("Others")
 }
 
@@ -125,12 +126,11 @@ enum class AudioFormat(
     val mimeType: String,
     val supportsBitrate: Boolean
 ) {
-    MP3("mp3", "MP3 (LAME)", "audio/mpeg", true),
     M4A("m4a", "M4A (AAC)", "audio/mp4", true),
+    MP3("mp3", "MP3 (LAME)", "audio/mpeg", true),
     OPUS("opus", "OPUS", "audio/opus", true),
     FLAC("flac", "FLAC (Lossless)", "audio/flac", false),
-    WAV("wav", "WAV (PCM 16-bit)", "audio/wav", false),
-    COPY("mka", "Copy Audio Stream", "audio/x-matroska", false)
+    WAV("wav", "WAV (PCM 16-bit)", "audio/wav", false)
 }
 
 @Serializable

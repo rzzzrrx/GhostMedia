@@ -161,7 +161,8 @@ fun BrowserSnifferScreen(
                     label = { Text("Mega.nz") }
                 )
                 if (addressText.contains("mega.nz/file/", ignoreCase = true) ||
-                    addressText.contains("gofile.io/d/", ignoreCase = true)
+                    addressText.contains("gofile.io/d/", ignoreCase = true) ||
+                    LinkResolver.isYtDlpUrl(addressText)
                 ) {
                     AssistChip(
                         onClick = { onGrabUrl(addressText, emptyMap()) },

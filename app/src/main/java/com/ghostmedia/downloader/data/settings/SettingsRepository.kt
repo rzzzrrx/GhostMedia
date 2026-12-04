@@ -19,7 +19,7 @@ data class AppSettings(
     val defaultThreads: Int = AUTO_THREADS,
     val maxConcurrentDownloads: Int = 3,
     val defaultAutoConvert: Boolean = true,
-    val defaultAudioFormat: AudioFormat = AudioFormat.COPY,
+    val defaultAudioFormat: AudioFormat = AudioFormat.M4A,
     val defaultAudioBitrateKbps: Int = 192,
     val deleteVideoAfterConvert: Boolean = false,
     val speedLimitKbPerSec: Int = 0, // 0 = unlimited
@@ -28,11 +28,13 @@ data class AppSettings(
     val clipboardDetectionEnabled: Boolean = true,
     val lastVideoFolderUri: String? = null,
     val lastMusicFolderUri: String? = null,
+    val lastCompressedFolderUri: String? = null,
     val lastOtherFolderUri: String? = null
 ) {
     fun lastFolderFor(category: DownloadCategory): String? = when (category) {
         DownloadCategory.VIDEOS -> lastVideoFolderUri
         DownloadCategory.MUSICS -> lastMusicFolderUri
+        DownloadCategory.COMPRESSED -> lastCompressedFolderUri
         DownloadCategory.OTHERS -> lastOtherFolderUri
     }
 
@@ -62,12 +64,13 @@ class SettingsRepository(private val context: Context) {
         val CLIPBOARD_DETECTION = booleanPreferencesKey("clipboard_detection_enabled")
         val LAST_VIDEO_FOLDER_URI = stringPreferencesKey("last_video_folder_uri")
         val LAST_MUSIC_FOLDER_URI = stringPreferencesKey("last_music_folder_uri")
+        val LAST_COMPRESSED_FOLDER_URI = stringPreferencesKey("last_compressed_folder_uri")
         val LAST_OTHER_FOLDER_URI = stringPreferencesKey("last_other_folder_uri")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data.map { prefs ->
-        val formatName = prefs[Keys.AUDIO_FORMAT] ?: AudioFormat.COPY.name
-        val format = runCatching { AudioFormat.valueOf(formatName) }.getOrDefault(AudioFormat.COPY)
+        val formatName = prefs[Keys.AUDIO_FORMAT] ?: AudioFormat.M4A.name
+        val format = runCatching { AudioFormat.valueOf(formatName) }.getOrDefault(AudioFormat.M4A)
         val proxyTypeName = prefs[Keys.PROXY_TYPE] ?: ProxyType.NONE.name
         val proxyType = runCatching { ProxyType.valueOf(proxyTypeName) }.getOrDefault(ProxyType.NONE)
         AppSettings(
@@ -89,6 +92,7 @@ class SettingsRepository(private val context: Context) {
             clipboardDetectionEnabled = prefs[Keys.CLIPBOARD_DETECTION] ?: true,
             lastVideoFolderUri = prefs[Keys.LAST_VIDEO_FOLDER_URI]?.takeIf { it.isNotBlank() },
             lastMusicFolderUri = prefs[Keys.LAST_MUSIC_FOLDER_URI]?.takeIf { it.isNotBlank() },
+            lastCompressedFolderUri = prefs[Keys.LAST_COMPRESSED_FOLDER_URI]?.takeIf { it.isNotBlank() },
             lastOtherFolderUri = prefs[Keys.LAST_OTHER_FOLDER_URI]?.takeIf { it.isNotBlank() }
         )
     }
@@ -139,6 +143,7 @@ class SettingsRepository(private val context: Context) {
         val key = when (category) {
             DownloadCategory.VIDEOS -> Keys.LAST_VIDEO_FOLDER_URI
             DownloadCategory.MUSICS -> Keys.LAST_MUSIC_FOLDER_URI
+            DownloadCategory.COMPRESSED -> Keys.LAST_COMPRESSED_FOLDER_URI
             DownloadCategory.OTHERS -> Keys.LAST_OTHER_FOLDER_URI
         }
         context.dataStore.edit { prefs ->

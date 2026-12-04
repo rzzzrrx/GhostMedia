@@ -29,7 +29,8 @@ class DownloadConverters {
     fun fromAudioFormat(value: AudioFormat): String = value.name
 
     @TypeConverter
-    fun toAudioFormat(value: String): AudioFormat = AudioFormat.valueOf(value)
+    fun toAudioFormat(value: String): AudioFormat =
+        runCatching { AudioFormat.valueOf(value) }.getOrDefault(AudioFormat.M4A)
 }
 
 @Database(

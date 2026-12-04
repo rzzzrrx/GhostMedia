@@ -25,7 +25,7 @@ object BatchUrlParser {
         '。', '，', '；', '：', '！', '？', '、', '”', '’', '》', '」', '』', '】'
     )
     private val SHARE_TEXT_DELIMITERS = setOf('【', '】', '「', '」', '『', '』', '《', '》', '，', '。', '！', '？')
-    private val BILIBILI_DOMAINS = setOf("bilibili.com", "bilibili.tv", "b23.tv", "bili2233.cn")
+    private val BILIBILI_DOMAINS = setOf("bilibili.com", "bilibili.tv", "biliintl.com", "b23.tv", "bili2233.cn")
 
     fun parseUrls(rawText: String): List<String> {
         if (rawText.isBlank()) return emptyList()

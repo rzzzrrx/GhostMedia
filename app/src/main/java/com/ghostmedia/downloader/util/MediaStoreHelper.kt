@@ -24,7 +24,7 @@ import java.io.FileOutputStream
 object MediaStoreHelper {
 
     const val DEFAULT_DOWNLOAD_RELATIVE_PATH = "Download/GhostMedia"
-    const val DEFAULT_AUDIO_RELATIVE_PATH = "Music/GhostMedia"
+    const val DEFAULT_AUDIO_RELATIVE_PATH = "Download/GhostMedia/Converted"
     private const val EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY = "com.android.externalstorage.documents"
     private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "opus", "flac", "wav", "ogg", "mka", "aac")
     private val json = Json { ignoreUnknownKeys = true }
@@ -51,21 +51,21 @@ object MediaStoreHelper {
     }
 
     fun getAppAudioDir(context: Context): File {
-        val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         if (publicDir != null) {
-            val ghostDir = File(publicDir, "GhostMedia")
+            val ghostDir = File(publicDir, "GhostMedia/Converted")
             if ((ghostDir.exists() || ghostDir.mkdirs()) && ghostDir.canWrite()) {
                 return ghostDir
             }
         }
-        val base = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir
-        return File(base, "GhostMediaAudio").apply { mkdirs() }
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        return File(base, "GhostMedia/Converted").apply { mkdirs() }
     }
 
     /**
      * Indexes or publishes a completed download/audio file into Android's public MediaStore.
-     * Downloads go into Download/GhostMedia/{Videos,Musics,Others}, while converted video-to-audio
-     * files stay in their own Music/GhostMedia folder.
+     * Downloads go into Download/GhostMedia/{Videos,Musics,Compressed,Others}, while converted
+     * video-to-audio files stay in their own Download/GhostMedia/Converted folder.
      */
     fun publishToMediaStore(
         context: Context,
@@ -87,13 +87,9 @@ object MediaStoreHelper {
         }
 
         val resolver = context.contentResolver
-        val collection = if (isAudio) {
-            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        } else {
-            MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        }
+        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val relativePath = if (isAudio) {
-            "${Environment.DIRECTORY_MUSIC}/GhostMedia"
+            "${Environment.DIRECTORY_DOWNLOADS}/GhostMedia/Converted"
         } else {
             val sub = (category ?: DownloadCategory.OTHERS).folderName
             "${Environment.DIRECTORY_DOWNLOADS}/GhostMedia/$sub"
@@ -314,8 +310,9 @@ object MediaStoreHelper {
             return
         }
 
+        val fallbackMime = if (convertedFile != null) audioMime else task.mimeType
         for (uriStr in exportedUris) {
-            if (uriStr !in audioUris && openUriWithExternalApp(context, uriStr, task.mimeType)) {
+            if (uriStr !in audioUris && openUriWithExternalApp(context, uriStr, fallbackMime)) {
                 return
             }
         }
@@ -501,10 +498,12 @@ object MediaStoreHelper {
         val outputFile = task.outputFilePath.takeIf { it.isNotBlank() }?.let(::File)
         val convertedFile = task.convertedAudioPath?.takeIf { it.isNotBlank() }?.let(::File)
         val outputExists = outputFile?.exists() == true
+        val category = LinkResolver.classifyCategory(task.fileName, task.mimeType)
+        val categoryRelativePath = "$DEFAULT_DOWNLOAD_RELATIVE_PATH/${category.folderName}"
 
         if (outputExists && outputFile != null) {
             val parent = outputFile.parentFile
-            val rel = parent?.let { extractRelativePathFromFile(it, storageRoot) } ?: DEFAULT_DOWNLOAD_RELATIVE_PATH
+            val rel = parent?.let { extractRelativePathFromFile(it, storageRoot) } ?: categoryRelativePath
             return TaskFolderTarget(
                 customTreeUri = customFolderUri,
                 relativePath = rel,
@@ -525,14 +524,14 @@ object MediaStoreHelper {
         if (customFolderUri != null) {
             return TaskFolderTarget(
                 customTreeUri = customFolderUri,
-                relativePath = DEFAULT_DOWNLOAD_RELATIVE_PATH,
+                relativePath = categoryRelativePath,
                 fallbackDir = outputFile?.parentFile
             )
         }
 
         if (outputFile != null) {
             val parent = outputFile.parentFile
-            val rel = parent?.let { extractRelativePathFromFile(it, storageRoot) } ?: DEFAULT_DOWNLOAD_RELATIVE_PATH
+            val rel = parent?.let { extractRelativePathFromFile(it, storageRoot) } ?: categoryRelativePath
             return TaskFolderTarget(
                 customTreeUri = null,
                 relativePath = rel,
@@ -549,10 +548,9 @@ object MediaStoreHelper {
             )
         }
 
-        val category = LinkResolver.classifyCategory(task.fileName, task.mimeType)
         return TaskFolderTarget(
             customTreeUri = null,
-            relativePath = "$DEFAULT_DOWNLOAD_RELATIVE_PATH/${category.folderName}",
+            relativePath = categoryRelativePath,
             fallbackDir = null
         )
     }
@@ -575,7 +573,11 @@ object MediaStoreHelper {
     }
 
     private fun isAudioUri(uriString: String): Boolean {
-        if (uriString.contains("/audio/", ignoreCase = true)) return true
+        if (uriString.contains("/audio/", ignoreCase = true) ||
+            uriString.contains("/converted/", ignoreCase = true)
+        ) {
+            return true
+        }
         val pathPart = uriString.substringBefore('?').substringBefore('#')
         val ext = pathPart.substringAfterLast('.', "").lowercase()
         return ext in AUDIO_EXTENSIONS

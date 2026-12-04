@@ -584,7 +584,7 @@ class LinkResolver(
     }
 
     private fun buildYtDlpResolvedMedia(rawUrl: String): ResolvedMedia {
-        val normalized = YtDlpEngine.normalizeYouTubeUrl(rawUrl)
+        val normalized = YtDlpEngine.normalizeYtDlpUrl(rawUrl)
         return ResolvedMedia(
             originalUrl = normalized,
             directUrl = normalized,
@@ -616,6 +616,7 @@ class LinkResolver(
             "youtube-nocookie.com",
             "bilibili.com",
             "bilibili.tv",
+            "biliintl.com",
             "b23.tv",
             "bili2233.cn"
         )
@@ -623,6 +624,7 @@ class LinkResolver(
         private val BILIBILI_HOSTS = setOf(
             "bilibili.com",
             "bilibili.tv",
+            "biliintl.com",
             "b23.tv",
             "bili2233.cn"
         )
@@ -715,6 +717,14 @@ class LinkResolver(
             "audio/ogg", "audio/opus" -> "opus"
             "audio/flac" -> "flac"
             "audio/wav", "audio/x-wav" -> "wav"
+            "application/zip", "application/x-zip-compressed" -> "zip"
+            "application/vnd.rar", "application/x-rar-compressed" -> "rar"
+            "application/x-7z-compressed" -> "7z"
+            "application/x-tar" -> "tar"
+            "application/gzip", "application/x-gzip" -> "gz"
+            "application/x-bzip2" -> "bz2"
+            "application/x-xz" -> "xz"
+            "application/zstd" -> "zst"
             else -> "bin"
         }
 
@@ -732,6 +742,14 @@ class LinkResolver(
                 "opus" -> "audio/opus"
                 "flac" -> "audio/flac"
                 "wav" -> "audio/wav"
+                "zip" -> "application/zip"
+                "rar" -> "application/vnd.rar"
+                "7z" -> "application/x-7z-compressed"
+                "tar" -> "application/x-tar"
+                "gz", "tgz" -> "application/gzip"
+                "bz2", "tbz2" -> "application/x-bzip2"
+                "xz", "txz" -> "application/x-xz"
+                "zst" -> "application/zstd"
                 "vtt" -> "text/vtt"
                 "srt" -> "application/x-subrip"
                 "ass", "ssa" -> "text/x-ssa"
@@ -753,9 +771,36 @@ class LinkResolver(
             return ext in setOf("mp3", "m4a", "aac", "opus", "ogg", "flac", "wav", "mka", "wma")
         }
 
+        private val COMPRESSED_EXTENSIONS = setOf(
+            "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "cab", "lzma"
+        )
+
+        private val COMPRESSED_MIME_TYPES = setOf(
+            "application/zip",
+            "application/x-zip-compressed",
+            "application/x-rar-compressed",
+            "application/vnd.rar",
+            "application/x-7z-compressed",
+            "application/gzip",
+            "application/x-gzip",
+            "application/x-tar",
+            "application/x-bzip2",
+            "application/x-xz",
+            "application/zstd",
+            "application/x-compressed"
+        )
+
+        fun isLikelyCompressedFile(name: String, mimeType: String?): Boolean {
+            val normalizedMime = mimeType?.substringBefore(';')?.trim()?.lowercase()
+            if (normalizedMime != null && normalizedMime in COMPRESSED_MIME_TYPES) return true
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return ext in COMPRESSED_EXTENSIONS
+        }
+
         fun classifyCategory(name: String, mimeType: String?): DownloadCategory = when {
             isLikelyVideoFile(name, mimeType) -> DownloadCategory.VIDEOS
             isLikelyAudioFile(name, mimeType) -> DownloadCategory.MUSICS
+            isLikelyCompressedFile(name, mimeType) -> DownloadCategory.COMPRESSED
             else -> DownloadCategory.OTHERS
         }
 

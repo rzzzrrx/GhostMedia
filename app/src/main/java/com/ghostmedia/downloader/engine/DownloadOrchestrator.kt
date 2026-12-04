@@ -71,7 +71,7 @@ data class EnqueueOptions(
     val threadCount: Int = 0,
     val startPaused: Boolean = false,
     val autoConvertToAudio: Boolean = true,
-    val audioFormat: AudioFormat = AudioFormat.COPY,
+    val audioFormat: AudioFormat = AudioFormat.M4A,
     val audioBitrateKbps: Int = 192,
     val deleteVideoAfterConvert: Boolean = false,
     val selectedQualityUrl: String? = null,
@@ -1038,13 +1038,22 @@ class DownloadOrchestrator(
                 dao.update(latest)
             }
 
-            // Export video/file (+ playlist items & subtitles) to custom folder if chosen, otherwise MediaStore
+            // Export video/file (+ playlist items & subtitles) to custom folder if chosen, otherwise MediaStore.
+            // When auto-converting a video with deleteVideoAfterConvert enabled, defer exporting the video
+            // so we don't leave a duplicate video in Download/GhostMedia/Videos after conversion succeeds.
             val latestProtocolConfig = runCatching {
                 json.decodeFromString<ProtocolDownloadConfig>(latest.protocolMetadataJson)
             }.getOrNull()
             val customFolderUri = latestProtocolConfig?.customFolderUri
             val primaryExportCategory = LinkResolver.classifyCategory(latest.fileName, latest.mimeType)
-            val exportEntries = listOf(targetFile to primaryExportCategory) + extraExportEntries
+            val willAutoConvert = latest.autoConvertToAudio &&
+                LinkResolver.isLikelyVideoFile(latest.fileName, latest.mimeType)
+            val deferPrimaryVideoExport = willAutoConvert && latest.deleteVideoAfterConvert
+            val exportEntries = if (deferPrimaryVideoExport) {
+                extraExportEntries.toList()
+            } else {
+                listOf(targetFile to primaryExportCategory) + extraExportEntries
+            }
             val persistedExportUris = LinkedHashSet<String>()
             runCatching {
                 persistedExportUris.addAll(json.decodeFromString<List<String>>(latest.exportedUrisJson))
@@ -1058,28 +1067,14 @@ class DownloadOrchestrator(
             }
 
             exportEntries.forEach { (fileToExport, exportCategory) ->
-                val fileMime = LinkResolver.guessMimeFromFileName(fileToExport.name)
-                    ?: latest.mimeType
-                    ?: "application/octet-stream"
-                val exportedCustomUri = if (!customFolderUri.isNullOrBlank()) {
-                    MediaStoreHelper.exportToTreeUri(
-                        context = context,
-                        sourceFile = fileToExport,
-                        treeUriString = customFolderUri,
-                        mimeType = fileMime
-                    )
-                } else {
-                    null
-                }
-                val exportedUri = exportedCustomUri ?: MediaStoreHelper.publishToMediaStore(
-                    context = context,
-                    sourceFile = fileToExport,
-                    mimeType = fileMime,
-                    isAudio = false,
-                    category = exportCategory
+                val exportedUri = exportSingleFile(
+                    fileToExport = fileToExport,
+                    exportCategory = exportCategory,
+                    fallbackMime = latest.mimeType,
+                    customFolderUri = customFolderUri
                 )
                 if (exportedUri != null) {
-                    persistedExportUris.add(exportedUri.toString())
+                    persistedExportUris.add(exportedUri)
                 }
             }
 
@@ -1089,8 +1084,13 @@ class DownloadOrchestrator(
             )
             dao.update(latest)
 
-            if (latest.autoConvertToAudio && LinkResolver.isLikelyVideoFile(latest.fileName, latest.mimeType)) {
-                runConversionForTask(latest)
+            if (willAutoConvert) {
+                runConversionForTask(
+                    task = latest,
+                    deferredPrimaryVideoExport = deferPrimaryVideoExport,
+                    primaryExportCategory = primaryExportCategory,
+                    customFolderUri = customFolderUri
+                )
             } else {
                 finishTaskWithStatus(
                     latest.copy(
@@ -1118,7 +1118,41 @@ class DownloadOrchestrator(
         }
     }
 
-    private suspend fun runConversionForTask(task: DownloadTaskEntity) {
+    private fun exportSingleFile(
+        fileToExport: File,
+        exportCategory: DownloadCategory,
+        fallbackMime: String?,
+        customFolderUri: String?
+    ): String? {
+        val fileMime = LinkResolver.guessMimeFromFileName(fileToExport.name)
+            ?: fallbackMime
+            ?: "application/octet-stream"
+        val exportedCustomUri = if (!customFolderUri.isNullOrBlank()) {
+            MediaStoreHelper.exportToTreeUri(
+                context = context,
+                sourceFile = fileToExport,
+                treeUriString = customFolderUri,
+                mimeType = fileMime
+            )
+        } else {
+            null
+        }
+        val exportedUri = exportedCustomUri ?: MediaStoreHelper.publishToMediaStore(
+            context = context,
+            sourceFile = fileToExport,
+            mimeType = fileMime,
+            isAudio = false,
+            category = exportCategory
+        )
+        return exportedUri?.toString()
+    }
+
+    private suspend fun runConversionForTask(
+        task: DownloadTaskEntity,
+        deferredPrimaryVideoExport: Boolean = false,
+        primaryExportCategory: DownloadCategory = DownloadCategory.VIDEOS,
+        customFolderUri: String? = null
+    ) {
         dao.updateConversionState(
             id = task.id,
             status = DownloadStatus.CONVERTING,
@@ -1157,14 +1191,29 @@ class DownloadOrchestrator(
                 isAudio = true
             )
             val latest = dao.getById(task.id) ?: task
-            val updatedUris = LinkedHashSet<String>().apply {
-                runCatching { addAll(json.decodeFromString<List<String>>(latest.exportedUrisJson)) }
-                if (audioUri != null) add(audioUri.toString())
+            val existingUris = runCatching {
+                json.decodeFromString<List<String>>(latest.exportedUrisJson)
+            }.getOrDefault(emptyList())
+            val updatedUris = LinkedHashSet<String>()
+            if (task.deleteVideoAfterConvert && !deferredPrimaryVideoExport) {
+                existingUris.forEach { uriString ->
+                    runCatching { MediaStoreHelper.deleteExportedUri(context, uriString) }
+                }
+            } else {
+                updatedUris.addAll(existingUris)
+            }
+            if (audioUri != null) updatedUris.add(audioUri.toString())
+
+            val finalOutputFilePath = if (task.deleteVideoAfterConvert && !videoFile.exists()) {
+                ""
+            } else {
+                latest.outputFilePath
             }
             finishTaskWithStatus(
                 latest.copy(
                     status = DownloadStatus.COMPLETED,
                     speedBytesPerSec = 0L,
+                    outputFilePath = finalOutputFilePath,
                     conversionProgress = 1f,
                     conversionMessage = "Audio ready: ${audioFile.name}",
                     convertedAudioPath = audioFile.absolutePath,
@@ -1174,12 +1223,24 @@ class DownloadOrchestrator(
             )
         }.onFailure { err ->
             val latest = dao.getById(task.id) ?: task
+            val updatedUris = LinkedHashSet<String>().apply {
+                runCatching { addAll(json.decodeFromString<List<String>>(latest.exportedUrisJson)) }
+            }
+            if (deferredPrimaryVideoExport && videoFile.exists()) {
+                exportSingleFile(
+                    fileToExport = videoFile,
+                    exportCategory = primaryExportCategory,
+                    fallbackMime = latest.mimeType,
+                    customFolderUri = customFolderUri
+                )?.let { updatedUris.add(it) }
+            }
             finishTaskWithStatus(
                 latest.copy(
                     status = DownloadStatus.COMPLETED,
                     speedBytesPerSec = 0L,
                     conversionProgress = 0f,
                     conversionMessage = "Conversion error: ${err.message}",
+                    exportedUrisJson = json.encodeToString(updatedUris.toList()),
                     completedAt = System.currentTimeMillis()
                 )
             )

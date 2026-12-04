@@ -60,7 +60,7 @@ data class AddDialogState(
     val editableFileName: String = "",
     val threadCount: Int = AppSettings.AUTO_THREADS,
     val autoConvert: Boolean = true,
-    val audioFormat: AudioFormat = AudioFormat.COPY,
+    val audioFormat: AudioFormat = AudioFormat.M4A,
     val bitrateKbps: Int = 192,
     val deleteVideoAfterConvert: Boolean = false,
     val selectedQuality: StreamQualityOption? = null,
@@ -114,7 +114,7 @@ data class ConverterScreenState(
     val selectedFileName: String? = null,
     val isProbing: Boolean = false,
     val probeInfo: MediaProbeInfo? = null,
-    val format: AudioFormat = AudioFormat.COPY,
+    val format: AudioFormat = AudioFormat.M4A,
     val bitrateKbps: Int = 192,
     val deleteOriginal: Boolean = false
 )
