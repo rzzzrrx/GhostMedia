@@ -5,6 +5,7 @@
 ![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026–35)-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.1-7F52FF?logo=kotlin&logoColor=white)
 ![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
 A native Android multi-threaded download manager and offline **FFmpeg** audio studio built with Kotlin and Jetpack Compose. Inspired by **1DM** and **Ghost-Downloader-3**, GhostMedia combines a work-stealing segmented HTTP engine with `yt-dlp` extraction, HLS/DASH stream capture, native **Mega.nz** / **GoFile.io** resolvers, and offline media conversion.
 
@@ -78,3 +79,9 @@ cd GhostMedia
 ### CI & Releases
 
 Pushing to `main` or creating a `v*` tag triggers [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml), which runs `gradle testDebugUnitTest`, builds Debug and Release APKs, signs the release build using repository secrets (`RELEASE_KEY_PEM`, `RELEASE_CERT_PEM`), uploads build artifacts, and publishes them to GitHub Releases.
+
+---
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
