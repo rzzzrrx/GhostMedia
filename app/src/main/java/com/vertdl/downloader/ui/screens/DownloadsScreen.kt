@@ -503,7 +503,7 @@ fun DownloadsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Tap + to paste a link from YouTube, Bilibili, Mega, GoFile, or any direct URL.",
+                                text = "Tap + to paste a link from YouTube/Shorts, TikTok, Instagram, Facebook, Bilibili, Mega, GoFile, or any direct URL.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -642,7 +642,7 @@ private fun DownloadItemCard(
     }
 
     val sourceBadge = when (task.sourceType) {
-        SourceType.YTDLP -> "yt-dlp"
+        SourceType.YTDLP -> LinkResolver.detectVideoPlatformLabel(task.originalUrl) ?: "yt-dlp"
         SourceType.DIRECT -> "Direct"
         SourceType.GOFILE -> "GoFile"
         SourceType.MEGA -> "Mega"

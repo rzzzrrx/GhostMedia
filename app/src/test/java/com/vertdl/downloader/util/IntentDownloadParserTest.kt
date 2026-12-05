@@ -95,6 +95,34 @@ class IntentDownloadParserTest {
     }
 
     @Test
+    fun `parse extracts clean social reel and tiktok urls from ACTION_SEND share text`() {
+        val samples = listOf(
+            "Check out this TikTok! https://vt.tiktok.com/ZS2abc123/ #fyp" to "https://vt.tiktok.com/ZS2abc123/",
+            "Watch this reel: https://www.instagram.com/reel/C9abc123XYZ/?igsh=MTIzNA==" to "https://www.instagram.com/reel/C9abc123XYZ/?igsh=MTIzNA==",
+            "Facebook reel https://www.facebook.com/share/r/1AbCdEfGh/?mibextid=wwXIfr" to "https://www.facebook.com/share/r/1AbCdEfGh/?mibextid=wwXIfr",
+            "Cool short https://youtube.com/shorts/dQw4w9WgXcQ?si=abc123" to "https://youtube.com/shorts/dQw4w9WgXcQ?si=abc123"
+        )
+        samples.forEach { (shareText, expectedUrl) ->
+            val intent = mockk<Intent>(relaxed = true) {
+                every { action } returns Intent.ACTION_SEND
+                every { getStringExtra(Intent.EXTRA_TEXT) } returns shareText
+                every { getBundleExtra("com.android.browser.headers") } returns null
+                every { getStringExtra("Referer") } returns null
+                every { getStringExtra("referer") } returns null
+                every { getStringExtra("Cookie") } returns null
+                every { getStringExtra("cookies") } returns null
+                every { getStringExtra("User-Agent") } returns null
+                every { getStringExtra("user_agent") } returns null
+                every { getStringExtra("filename") } returns null
+                every { getStringExtra("extra_filename") } returns null
+                every { getStringExtra(Intent.EXTRA_TITLE) } returns null
+            }
+            val parsed = IntentDownloadParser.parse(intent)
+            assertEquals("Failed for share text: $shareText", expectedUrl, parsed?.url)
+        }
+    }
+
+    @Test
     fun `parse returns null when no http url is present`() {
         val intent = mockk<Intent>(relaxed = true) {
             every { action } returns Intent.ACTION_SEND

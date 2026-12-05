@@ -205,13 +205,14 @@ fun AddDownloadDialog(
                 } else {
                     val isVideoSite = LinkResolver.isYtDlpUrl(state.url) ||
                         state.resolvedItems.firstOrNull()?.sourceType == SourceType.YTDLP
+                    val detectedPlatform = LinkResolver.detectVideoPlatformLabel(state.url)
 
                     OutlinedTextField(
                         value = state.url,
                         onValueChange = { rawInput ->
                             onUrlChange(BatchUrlParser.extractShareUrlOrKeep(rawInput))
                         },
-                        label = { Text("URL (Direct, Mega, GoFile, HLS/DASH, FTP, YT/Bilibili)") },
+                        label = { Text("URL (YT/Shorts, TikTok, IG, FB, Bilibili, Mega, Direct)") },
                         singleLine = false,
                         maxLines = 3,
                         modifier = Modifier.fillMaxWidth()
@@ -220,7 +221,15 @@ fun AddDownloadDialog(
                     if (isVideoSite) {
                         AssistChip(
                             onClick = {},
-                            label = { Text("yt-dlp • Single-pass resolve & download") }
+                            label = {
+                                Text(
+                                    if (detectedPlatform != null) {
+                                        "$detectedPlatform • yt-dlp fast grab"
+                                    } else {
+                                        "yt-dlp • Single-pass resolve & download"
+                                    }
+                                )
+                            }
                         )
                     } else {
                         Row(
@@ -524,7 +533,7 @@ fun AddDownloadDialog(
                     }
                     Text(
                         text = if (isYtDlpInput) {
-                            "Uses yt-dlp --concurrent-fragments (bandwidth prober disabled for YT/Bilibili)"
+                            "Uses yt-dlp fast path / --concurrent-fragments for video sites"
                         } else if (state.threadCount <= 0) {
                             "Probes host & bandwidth; adjusts threads automatically"
                         } else {

@@ -610,15 +610,10 @@ class LinkResolver(
         private val CONTENT_DISP_PLAIN =
             Regex("""filename\s*=\s*"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
 
-        private val YTDLP_HOSTS = setOf(
+        private val YOUTUBE_HOSTS = setOf(
             "youtube.com",
             "youtu.be",
-            "youtube-nocookie.com",
-            "bilibili.com",
-            "bilibili.tv",
-            "biliintl.com",
-            "b23.tv",
-            "bili2233.cn"
+            "youtube-nocookie.com"
         )
 
         private val BILIBILI_HOSTS = setOf(
@@ -628,6 +623,27 @@ class LinkResolver(
             "b23.tv",
             "bili2233.cn"
         )
+
+        private val FACEBOOK_HOSTS = setOf(
+            "facebook.com",
+            "fb.watch",
+            "fb.com"
+        )
+
+        private val INSTAGRAM_HOSTS = setOf(
+            "instagram.com",
+            "instagr.am"
+        )
+
+        private val TIKTOK_HOSTS = setOf(
+            "tiktok.com"
+        )
+
+        private val TIKTOK_EXACT_HOSTS = setOf(
+            "tiktokv.com"
+        )
+
+        private val YTDLP_HOSTS = YOUTUBE_HOSTS + BILIBILI_HOSTS + FACEBOOK_HOSTS + INSTAGRAM_HOSTS + TIKTOK_HOSTS
 
         data class ParsedMegaLink(val fileId: String, val key: String)
 
@@ -645,18 +661,67 @@ class LinkResolver(
             return hostPart.lowercase().removePrefix("www.").takeIf { it.isNotBlank() && !it.contains(' ') }
         }
 
+        private fun hostMatchesDomains(host: String, domains: Set<String>): Boolean =
+            domains.any { domain -> host == domain || host.endsWith(".$domain") }
+
+        fun isYouTubeUrl(url: String): Boolean {
+            val host = extractNormalizedHost(url) ?: return false
+            return hostMatchesDomains(host, YOUTUBE_HOSTS)
+        }
+
+        fun isYouTubeShortsUrl(url: String): Boolean {
+            if (!isYouTubeUrl(url)) return false
+            val path = runCatching {
+                val trimmed = url.trim()
+                val candidate = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+                URI(candidate).rawPath.orEmpty()
+            }.getOrElse {
+                url.substringAfter("://", url).substringAfter('/', "").let { "/$it" }
+            }.lowercase()
+            return path.startsWith("/shorts/") ||
+                path == "/shorts" ||
+                path.startsWith("/reel/") ||
+                path.startsWith("/reels/")
+        }
+
         fun isBilibiliUrl(url: String): Boolean {
             val host = extractNormalizedHost(url) ?: return false
-            return BILIBILI_HOSTS.any { domain -> host == domain || host.endsWith(".$domain") }
+            return hostMatchesDomains(host, BILIBILI_HOSTS)
+        }
+
+        fun isFacebookUrl(url: String): Boolean {
+            val host = extractNormalizedHost(url) ?: return false
+            return hostMatchesDomains(host, FACEBOOK_HOSTS)
+        }
+
+        fun isInstagramUrl(url: String): Boolean {
+            val host = extractNormalizedHost(url) ?: return false
+            return hostMatchesDomains(host, INSTAGRAM_HOSTS)
+        }
+
+        fun isTikTokUrl(url: String): Boolean {
+            val host = extractNormalizedHost(url) ?: return false
+            return hostMatchesDomains(host, TIKTOK_HOSTS) || host in TIKTOK_EXACT_HOSTS
+        }
+
+        fun detectVideoPlatformLabel(url: String): String? = when {
+            isYouTubeShortsUrl(url) -> "YouTube Shorts"
+            isYouTubeUrl(url) -> "YouTube"
+            isTikTokUrl(url) -> "TikTok"
+            isInstagramUrl(url) -> "Instagram"
+            isFacebookUrl(url) -> "Facebook"
+            isBilibiliUrl(url) -> "Bilibili"
+            else -> null
         }
 
         fun isYtDlpUrl(url: String): Boolean {
             val host = extractNormalizedHost(url)
             if (!host.isNullOrBlank()) {
-                return YTDLP_HOSTS.any { domain -> host == domain || host.endsWith(".$domain") }
+                return hostMatchesDomains(host, YTDLP_HOSTS) || host in TIKTOK_EXACT_HOSTS
             }
             val lower = url.trim().lowercase()
-            return YTDLP_HOSTS.any { domain ->
+            val allDomains = YTDLP_HOSTS + TIKTOK_EXACT_HOSTS
+            return allDomains.any { domain ->
                 lower.contains("://$domain") ||
                     lower.contains(".$domain") ||
                     lower.startsWith("$domain/")

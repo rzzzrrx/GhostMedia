@@ -347,7 +347,7 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Fast-path segmented downloader + FFmpeg remux for YouTube, Bilibili, and 1000+ sites.",
+                    text = "Fast-path segmented downloader + FFmpeg remux for YouTube/Shorts, TikTok, Instagram, Facebook, Bilibili, and 1000+ sites. Sign in via the Browser tab to supply cookies for login-gated reels.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

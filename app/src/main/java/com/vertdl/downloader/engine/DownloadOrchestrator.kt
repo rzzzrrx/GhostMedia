@@ -961,6 +961,7 @@ class DownloadOrchestrator(
                         proxyUrl = effectiveProxy.toProxyUrl(),
                         knownTotalBytes = currentTask.totalBytes,
                         httpClientOverride = clientOverride,
+                        customHeaders = headers,
                         onTitleDiscovered = { discoveredName ->
                             val row = dao.getById(taskId) ?: currentTask
                             dao.update(row.copy(fileName = discoveredName))

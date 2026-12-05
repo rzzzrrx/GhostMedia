@@ -100,7 +100,8 @@ class VertDlApp : Application() {
             context = this,
             readyInitializer = ::ensureYtDlpReady,
             httpClient = httpClient,
-            segmentedEngine = segmentedEngine
+            segmentedEngine = segmentedEngine,
+            cookieProvider = { url -> YtDlpEngine.collectWebViewCookiesForUrl(url) }
         )
 
         orchestrator = DownloadOrchestrator(

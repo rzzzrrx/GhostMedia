@@ -2,6 +2,7 @@ package com.vertdl.downloader.engine.protocol
 
 import android.content.Context
 import android.util.Log
+import android.webkit.CookieManager
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
@@ -172,7 +173,8 @@ class YtDlpEngine(
     private val shortUrlResolver: (suspend (url: String, proxyUrl: String?) -> String?)? = null,
     private val segmentedEngine: SegmentedDownloadEngine? = null,
     private val ffmpegRemuxer: (suspend (args: List<String>) -> YtDlpRemuxResult)? = null,
-    private val streamProbe: (suspend (url: String, headers: Map<String, String>, client: OkHttpClient) -> YtDlpStreamProbe)? = null
+    private val streamProbe: (suspend (url: String, headers: Map<String, String>, client: OkHttpClient) -> YtDlpStreamProbe)? = null,
+    private val cookieProvider: ((String) -> String?)? = null
 ) {
     private val execScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeProcesses = ConcurrentHashMap<String, String>()
@@ -242,6 +244,7 @@ class YtDlpEngine(
         proxyUrl: String? = null,
         knownTotalBytes: Long = -1L,
         httpClientOverride: OkHttpClient? = null,
+        customHeaders: Map<String, String> = emptyMap(),
         onTitleDiscovered: suspend (String) -> Unit = {},
         onDownloadStarted: suspend () -> Unit = {},
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
@@ -260,47 +263,72 @@ class YtDlpEngine(
         ensureReady()
         stagingDir.mkdirs()
 
-        if (segmentedEngine != null && !downloadPlaylist && !downloadSubtitles) {
-            val fastPathResult = trySegmentedFastPath(
+        val cookieHeader = customHeaders.entries
+            .firstOrNull { it.key.equals("Cookie", ignoreCase = true) }
+            ?.value
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: cookieProvider?.let { provider ->
+                runCatching {
+                    provider(effectiveUrl)?.takeIf { it.isNotBlank() }
+                        ?: provider(originalUrl)?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+            }
+        val cookieFile = cookieHeader?.let { headerVal ->
+            writeNetscapeCookieFile(stagingDir, effectiveUrl, headerVal)
+        }
+
+        try {
+            if (segmentedEngine != null && !downloadPlaylist && !downloadSubtitles) {
+                val fastPathResult = trySegmentedFastPath(
+                    taskId = taskId,
+                    effectiveUrl = effectiveUrl,
+                    stagingDir = stagingDir,
+                    customFileName = customFileName,
+                    threadCount = threadCount,
+                    selectedQualityId = selectedQualityId,
+                    speedLimitKbPerSec = speedLimitKbPerSec,
+                    proxyUrl = proxyUrl,
+                    httpClientOverride = httpClientOverride,
+                    cookiesFilePath = cookieFile?.absolutePath,
+                    onTitleDiscovered = onTitleDiscovered,
+                    onDownloadStarted = onDownloadStarted,
+                    onProgress = onProgress
+                )
+                if (fastPathResult != null) {
+                    return@withContext fastPathResult
+                }
+                // Clear any leftover staging files before falling back to native yt-dlp
+                // so stale fast-path artifacts can never be exported alongside the final file.
+                runCatching {
+                    stagingDir.listFiles()?.forEach { child ->
+                        if (child.absolutePath != cookieFile?.absolutePath) {
+                            child.deleteRecursively()
+                        }
+                    }
+                }
+            }
+
+            runNativeYtDlp(
                 taskId = taskId,
                 effectiveUrl = effectiveUrl,
                 stagingDir = stagingDir,
                 customFileName = customFileName,
                 threadCount = threadCount,
                 selectedQualityId = selectedQualityId,
+                downloadSubtitles = downloadSubtitles,
+                downloadPlaylist = downloadPlaylist,
                 speedLimitKbPerSec = speedLimitKbPerSec,
                 proxyUrl = proxyUrl,
-                httpClientOverride = httpClientOverride,
+                knownTotalBytes = knownTotalBytes,
+                cookiesFilePath = cookieFile?.absolutePath,
                 onTitleDiscovered = onTitleDiscovered,
                 onDownloadStarted = onDownloadStarted,
                 onProgress = onProgress
             )
-            if (fastPathResult != null) {
-                return@withContext fastPathResult
-            }
-            // Clear any leftover staging files before falling back to native yt-dlp
-            // so stale fast-path artifacts can never be exported alongside the final file.
-            runCatching {
-                stagingDir.listFiles()?.forEach { child -> child.deleteRecursively() }
-            }
+        } finally {
+            runCatching { cookieFile?.delete() }
         }
-
-        runNativeYtDlp(
-            taskId = taskId,
-            effectiveUrl = effectiveUrl,
-            stagingDir = stagingDir,
-            customFileName = customFileName,
-            threadCount = threadCount,
-            selectedQualityId = selectedQualityId,
-            downloadSubtitles = downloadSubtitles,
-            downloadPlaylist = downloadPlaylist,
-            speedLimitKbPerSec = speedLimitKbPerSec,
-            proxyUrl = proxyUrl,
-            knownTotalBytes = knownTotalBytes,
-            onTitleDiscovered = onTitleDiscovered,
-            onDownloadStarted = onDownloadStarted,
-            onProgress = onProgress
-        )
     }
 
     private suspend fun trySegmentedFastPath(
@@ -313,6 +341,7 @@ class YtDlpEngine(
         speedLimitKbPerSec: Int,
         proxyUrl: String?,
         httpClientOverride: OkHttpClient?,
+        cookiesFilePath: String? = null,
         onTitleDiscovered: suspend (String) -> Unit,
         onDownloadStarted: suspend () -> Unit,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
@@ -327,7 +356,8 @@ class YtDlpEngine(
             val jsonReq = buildJsonDumpRequest(
                 effectiveUrl = effectiveUrl,
                 selectedQualityId = selectedQualityId,
-                proxyUrl = proxyUrl
+                proxyUrl = proxyUrl,
+                cookiesFilePath = cookiesFilePath
             )
             val maskedProxyLabel = if (proxyUrl.isNullOrBlank()) {
                 "DIRECT"
@@ -439,8 +469,12 @@ class YtDlpEngine(
 
             val isBilibiliSource = LinkResolver.isBilibiliUrl(effectiveUrl) ||
                 plan.streams.any { isBilibiliCdnUrl(it.url) }
+            val isSocialCdnSource = LinkResolver.isTikTokUrl(effectiveUrl) ||
+                LinkResolver.isInstagramUrl(effectiveUrl) ||
+                LinkResolver.isFacebookUrl(effectiveUrl) ||
+                plan.streams.any { isTikTokCdnUrl(it.url) || isInstagramCdnUrl(it.url) || isFacebookCdnUrl(it.url) }
             val effectiveThreads = if (threadCount <= 0) {
-                if (isBilibiliSource) DEFAULT_BILIBILI_FAST_PATH_THREADS else DEFAULT_FAST_PATH_THREADS
+                if (isBilibiliSource || isSocialCdnSource) DEFAULT_BILIBILI_FAST_PATH_THREADS else DEFAULT_FAST_PATH_THREADS
             } else {
                 threadCount.coerceIn(1, 16)
             }
@@ -790,6 +824,7 @@ class YtDlpEngine(
         speedLimitKbPerSec: Int,
         proxyUrl: String?,
         knownTotalBytes: Long,
+        cookiesFilePath: String? = null,
         onTitleDiscovered: suspend (String) -> Unit,
         onDownloadStarted: suspend () -> Unit,
         onProgress: suspend (DownloadProgressSnapshot) -> Unit
@@ -812,7 +847,8 @@ class YtDlpEngine(
                 downloadSubtitles = downloadSubtitles,
                 downloadPlaylist = downloadPlaylist,
                 speedLimitKbPerSec = speedLimitKbPerSec,
-                proxyUrl = proxyUrl
+                proxyUrl = proxyUrl,
+                cookiesFilePath = cookiesFilePath
             )
 
             val maskedProxyLabel = if (proxyUrl.isNullOrBlank()) {
@@ -963,7 +999,9 @@ class YtDlpEngine(
                 throw LinkResolutionException(FailureCategory.RESOLVER_FAILED, "yt-dlp", msg)
             }
 
-            val allFiles = stagingDir.listFiles()?.filter { it.isFile && it.length() > 0L }.orEmpty()
+            val allFiles = stagingDir.listFiles()
+                ?.filter { it.isFile && it.length() > 0L && !it.name.startsWith(".") && it.name != COOKIE_FILE_NAME }
+                .orEmpty()
             val subtitleFiles = allFiles
                 .filter { it.extension.lowercase() in SUBTITLE_EXTENSIONS }
                 .sortedBy { it.name }
@@ -1064,7 +1102,7 @@ class YtDlpEngine(
         val trimmed = rawUrl.trim()
         if (trimmed.isBlank()) return trimmed
 
-        val expanded = if (isBilibiliShortHost(trimmed)) {
+        val expanded = if (isExpandableShortUrl(trimmed)) {
             val resolver = shortUrlResolver
             val customResolved = resolver?.let { nonNullResolver ->
                 runCatching { nonNullResolver.invoke(trimmed, proxyUrl) }.getOrNull()
@@ -1074,7 +1112,7 @@ class YtDlpEngine(
                 resolver != null -> trimmed
                 else -> {
                     val client = httpClientOverride ?: httpClient ?: defaultRedirectHttpClient
-                    expandBilibiliShortUrl(trimmed, client)
+                    expandShortUrl(trimmed, client)
                 }
             }
         } else {
@@ -1134,6 +1172,10 @@ class YtDlpEngine(
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val BILIBILI_DEFAULT_REFERER = "https://www.bilibili.com/"
         private const val BILIBILI_DEFAULT_ORIGIN = "https://www.bilibili.com"
+        private const val TIKTOK_DEFAULT_REFERER = "https://www.tiktok.com/"
+        private const val INSTAGRAM_DEFAULT_REFERER = "https://www.instagram.com/"
+        private const val FACEBOOK_DEFAULT_REFERER = "https://www.facebook.com/"
+        internal const val COOKIE_FILE_NAME = ".ytdlp_cookies.txt"
 
         private val fastPathJson = Json {
             ignoreUnknownKeys = true
@@ -1143,7 +1185,7 @@ class YtDlpEngine(
         private val MP4_COMPATIBLE_EXTENSIONS = setOf("mp4", "m4s", "m4a", "m4v", "mov")
         private val NON_MP4_EXTENSIONS = setOf("webm", "mkv", "ogg", "opus", "flac", "avi", "flv")
         private val MP4_COMPATIBLE_CODEC_PREFIXES = listOf(
-            "avc", "h264", "hevc", "hvc1", "hev1", "h265", "av01", "av1", "mp4a", "aac", "mp3"
+            "avc", "h264", "hevc", "hvc1", "hev1", "h265", "bytevc", "av01", "av1", "mp4a", "aac", "mp3"
         )
         private val MEDIA_EXTENSION_REGEX = Regex(
             """\.(mp4|mkv|webm|mov|flv|m4a|mp3|opus|flac|wav|m4s|bin)$""",
@@ -1151,9 +1193,18 @@ class YtDlpEngine(
         )
 
         private val SUBTITLE_EXTENSIONS = setOf("srt", "vtt", "ass", "ssa", "lrc", "ttml")
-        private val TEMP_EXTENSIONS = setOf("part", "ytdl", "tmp")
+        private val TEMP_EXTENSIONS = setOf("part", "ytdl", "tmp", "txt")
         private val BILIBILI_CANONICAL_HOSTS = setOf("bilibili.com", "www.bilibili.com", "m.bilibili.com")
         private val BILIBILI_SHORT_HOSTS = setOf("bili2233.cn", "b23.tv")
+        private val TIKTOK_SHORT_HOSTS = setOf("vm.tiktok.com", "vt.tiktok.com")
+        private val TIKTOK_CANONICAL_HOSTS = setOf("tiktok.com", "www.tiktok.com", "m.tiktok.com")
+        private val INSTAGRAM_CANONICAL_HOSTS = setOf("instagram.com", "www.instagram.com", "m.instagram.com", "instagr.am", "www.instagr.am")
+        private val FACEBOOK_SHORT_HOSTS = setOf("fb.watch", "fb.com")
+        private val FACEBOOK_CANONICAL_HOSTS = setOf(
+            "facebook.com", "www.facebook.com", "m.facebook.com",
+            "mbasic.facebook.com", "touch.facebook.com", "web.facebook.com"
+        )
+        private val YOUTUBE_SHORTS_HOSTS = setOf("youtube.com", "www.youtube.com", "m.youtube.com")
         private val BILIBILI_LANG_VIDEO_PREFIX_REGEX = Regex(
             """^/[A-Za-z]{1,4}(?:-[A-Za-z0-9]{2,8})*(?=/video(?:/|$))""",
             RegexOption.IGNORE_CASE
@@ -1169,6 +1220,23 @@ class YtDlpEngine(
             "unique_k", "is_story_h5", "timestamp", "ts", "mid", "up_id",
             "refer_from", "launch_id", "csource", "seid", "from", "trackid",
             "jump_opus"
+        )
+        private val TIKTOK_TRACKING_PARAMS = setOf(
+            "_t", "_r", "is_from_webapp", "sender_device", "is_copy_url",
+            "sender_web_id", "u_code", "share_item_id", "share_app_id",
+            "share_link_id", "social_sharing", "checksum", "sec_uid",
+            "sec_user_id", "tt_from", "enable_checksum", "enter_from",
+            "enter_method", "fbclid", "igsh"
+        )
+        private val INSTAGRAM_TRACKING_PARAMS = setOf(
+            "igsh", "igshid", "fbclid", "s", "r"
+        )
+        private val FACEBOOK_TRACKING_PARAMS = setOf(
+            "mibextid", "rdid", "share_url", "sfnsn", "ref", "refsrc",
+            "fs", "extid", "fbclid", "__tn__"
+        )
+        private val LOGIN_REDIRECT_PATH_MARKERS = listOf(
+            "/login", "/accounts/login", "/checkpoint", "/unsupportedbrowser", "/challenge/"
         )
         private val ipv4FirstDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
@@ -1228,12 +1296,20 @@ class YtDlpEngine(
             selectedQualityId?.trim().equals(YtDlpQualityPreset.AUDIO_ONLY.id, ignoreCase = true)
 
         fun placeholderTitleForUrl(rawUrl: String): String {
-            val host = runCatching { URI(rawUrl.trim()).host?.lowercase().orEmpty() }
+            val trimmed = rawUrl.trim()
+            val host = runCatching { URI(trimmed).host?.lowercase().orEmpty() }
                 .getOrDefault("")
-                .ifBlank { LinkResolver.extractNormalizedHost(rawUrl).orEmpty() }
+                .ifBlank { LinkResolver.extractNormalizedHost(trimmed).orEmpty() }
+            val path = (runCatching { URI(trimmed).rawPath }.getOrNull()
+                ?: trimmed.toHttpUrlOrNull()?.encodedPath
+                ?: "").lowercase()
             return when {
                 host.contains("bilibili") || host.contains("biliintl") || host.contains("b23.tv") || host.contains("bili2233.cn") -> "Bilibili Video"
+                LinkResolver.isYouTubeShortsUrl(trimmed) -> "YouTube Short"
                 host.contains("youtube") || host.contains("youtu.be") -> "YouTube Video"
+                LinkResolver.isTikTokUrl(trimmed) -> "TikTok Video"
+                LinkResolver.isInstagramUrl(trimmed) -> if (path.startsWith("/reel") || path.startsWith("/share/reel")) "Instagram Reel" else "Instagram Video"
+                LinkResolver.isFacebookUrl(trimmed) -> if (path.startsWith("/reel") || path.startsWith("/share/r/")) "Facebook Reel" else "Facebook Video"
                 else -> "Video Download"
             }
         }
@@ -1260,7 +1336,8 @@ class YtDlpEngine(
 
         internal fun buildJsonDumpOptionPairs(
             selectedQualityId: String?,
-            proxyUrl: String?
+            proxyUrl: String?,
+            cookiesFilePath: String? = null
         ): List<Pair<String, String?>> = buildList {
             add("--dump-single-json" to null)
             add("--no-warnings" to null)
@@ -1277,18 +1354,24 @@ class YtDlpEngine(
                 add("--proxy=" to null)
             }
 
+            if (!cookiesFilePath.isNullOrBlank()) {
+                add("--cookies" to cookiesFilePath)
+            }
+
             add("-f" to resolveFormatSelector(selectedQualityId))
         }
 
         internal fun buildJsonDumpRequest(
             effectiveUrl: String,
             selectedQualityId: String?,
-            proxyUrl: String?
+            proxyUrl: String?,
+            cookiesFilePath: String? = null
         ): YoutubeDLRequest = buildYtDlpRequest(
             effectiveUrl = effectiveUrl,
             optionPairs = buildJsonDumpOptionPairs(
                 selectedQualityId = selectedQualityId,
-                proxyUrl = proxyUrl
+                proxyUrl = proxyUrl,
+                cookiesFilePath = cookiesFilePath
             )
         )
 
@@ -1299,7 +1382,8 @@ class YtDlpEngine(
             downloadSubtitles: Boolean,
             downloadPlaylist: Boolean,
             speedLimitKbPerSec: Int,
-            proxyUrl: String?
+            proxyUrl: String?,
+            cookiesFilePath: String? = null
         ): List<Pair<String, String?>> = buildList {
             add("--ignore-config" to null)
             add("--newline" to null)
@@ -1327,6 +1411,10 @@ class YtDlpEngine(
                 add("--proxy" to trimmedProxy)
             } else {
                 add("--proxy=" to null)
+            }
+
+            if (!cookiesFilePath.isNullOrBlank()) {
+                add("--cookies" to cookiesFilePath)
             }
 
             add("-f" to resolveFormatSelector(selectedQualityId))
@@ -1395,7 +1483,8 @@ class YtDlpEngine(
             downloadSubtitles: Boolean,
             downloadPlaylist: Boolean,
             speedLimitKbPerSec: Int,
-            proxyUrl: String?
+            proxyUrl: String?,
+            cookiesFilePath: String? = null
         ): YoutubeDLRequest = buildYtDlpRequest(
             effectiveUrl = effectiveUrl,
             optionPairs = buildDownloadOptionPairs(
@@ -1405,7 +1494,8 @@ class YtDlpEngine(
                 downloadSubtitles = downloadSubtitles,
                 downloadPlaylist = downloadPlaylist,
                 speedLimitKbPerSec = speedLimitKbPerSec,
-                proxyUrl = proxyUrl
+                proxyUrl = proxyUrl,
+                cookiesFilePath = cookiesFilePath
             )
         )
 
@@ -1432,6 +1522,120 @@ class YtDlpEngine(
                 host.endsWith("hdslb.com") ||
                 host.endsWith("biliapi.net") ||
                 (host.endsWith("akamaized.net") && url.contains("/upgcxcode/", ignoreCase = true))
+        }
+
+        internal fun isTikTokCdnUrl(url: String): Boolean {
+            val host = LinkResolver.extractNormalizedHost(url) ?: return false
+            return host.endsWith("tiktokcdn.com") ||
+                host.endsWith("tiktokcdn-us.com") ||
+                host.endsWith("tiktokcdn-eu.com") ||
+                host.endsWith("byteoversea.com") ||
+                host.endsWith("ibytedtos.com") ||
+                host.endsWith("muscdn.com") ||
+                host.endsWith("tiktokv.com")
+        }
+
+        internal fun isInstagramCdnUrl(url: String): Boolean {
+            val host = LinkResolver.extractNormalizedHost(url) ?: return false
+            return host.endsWith("cdninstagram.com")
+        }
+
+        internal fun isFacebookCdnUrl(url: String): Boolean {
+            val host = LinkResolver.extractNormalizedHost(url) ?: return false
+            return host.endsWith("fbcdn.net") || host.endsWith("fbsbx.com")
+        }
+
+        internal fun cookieDomainForUrl(url: String): String? {
+            return when {
+                LinkResolver.isFacebookUrl(url) -> ".facebook.com"
+                LinkResolver.isInstagramUrl(url) -> ".instagram.com"
+                LinkResolver.isTikTokUrl(url) -> ".tiktok.com"
+                LinkResolver.isYouTubeUrl(url) -> ".youtube.com"
+                LinkResolver.isBilibiliUrl(url) -> {
+                    val host = LinkResolver.extractNormalizedHost(url).orEmpty()
+                    when {
+                        host.endsWith("bilibili.tv") -> ".bilibili.tv"
+                        host.endsWith("biliintl.com") -> ".biliintl.com"
+                        else -> ".bilibili.com"
+                    }
+                }
+                else -> LinkResolver.extractNormalizedHost(url)?.let { ".$it" }
+            }
+        }
+
+        internal fun formatNetscapeCookies(url: String, rawCookieHeader: String): String? {
+            val domain = cookieDomainForUrl(url) ?: return null
+            val pairs = rawCookieHeader.split(';')
+                .mapNotNull { segment ->
+                    val trimmed = segment.trim()
+                    val eqIdx = trimmed.indexOf('=')
+                    if (eqIdx <= 0) return@mapNotNull null
+                    val name = trimmed.substring(0, eqIdx).trim()
+                    val value = trimmed.substring(eqIdx + 1).trim()
+                        .replace("\r", "")
+                        .replace("\n", "")
+                        .replace("\t", "")
+                    if (name.isEmpty() || name.any { it == '\t' || it == '\r' || it == '\n' }) {
+                        null
+                    } else {
+                        name to value
+                    }
+                }
+            if (pairs.isEmpty()) return null
+            return buildString {
+                append("# Netscape HTTP Cookie File\n")
+                pairs.forEach { (name, value) ->
+                    append(domain).append("\tTRUE\t/\tTRUE\t0\t")
+                        .append(name).append('\t').append(value).append('\n')
+                }
+            }
+        }
+
+        internal fun writeNetscapeCookieFile(
+            stagingDir: File,
+            url: String,
+            rawCookieHeader: String
+        ): File? {
+            val content = formatNetscapeCookies(url, rawCookieHeader) ?: return null
+            return runCatching {
+                stagingDir.mkdirs()
+                File(stagingDir, COOKIE_FILE_NAME).apply {
+                    writeText(content, Charsets.UTF_8)
+                }
+            }.getOrNull()
+        }
+
+        fun collectWebViewCookiesForUrl(url: String): String? {
+            val trimmed = url.trim()
+            if (trimmed.isBlank()) return null
+            return runCatching {
+                val cm = CookieManager.getInstance()
+                val candidates = buildList {
+                    add(trimmed)
+                    when {
+                        LinkResolver.isInstagramUrl(trimmed) -> add("https://www.instagram.com/")
+                        LinkResolver.isFacebookUrl(trimmed) -> add("https://www.facebook.com/")
+                        LinkResolver.isTikTokUrl(trimmed) -> add("https://www.tiktok.com/")
+                        LinkResolver.isYouTubeUrl(trimmed) -> add("https://www.youtube.com/")
+                        LinkResolver.isBilibiliUrl(trimmed) -> add("https://www.bilibili.com/")
+                    }
+                }.distinct()
+                val merged = LinkedHashMap<String, String>()
+                candidates.forEach { candidateUrl ->
+                    val raw = cm.getCookie(candidateUrl).orEmpty()
+                    raw.split(';').forEach { part ->
+                        val eq = part.indexOf('=')
+                        if (eq > 0) {
+                            val key = part.substring(0, eq).trim()
+                            val value = part.substring(eq + 1).trim()
+                            if (key.isNotEmpty() && !merged.containsKey(key)) {
+                                merged[key] = value
+                            }
+                        }
+                    }
+                }
+                if (merged.isEmpty()) null else merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            }.getOrNull()
         }
 
         internal fun parseFastPathJson(rawJson: String, sourceUrl: String? = null): YtDlpJsonParseResult {
@@ -1519,21 +1723,50 @@ class YtDlpEngine(
                 val isBilibiliStream = isBilibiliCdnUrl(url) ||
                     (!sourceUrl.isNullOrBlank() && LinkResolver.isBilibiliUrl(sourceUrl)) ||
                     (!webpageUrl.isNullOrBlank() && LinkResolver.isBilibiliUrl(webpageUrl))
+                val isTikTokStream = isTikTokCdnUrl(url) ||
+                    (!sourceUrl.isNullOrBlank() && LinkResolver.isTikTokUrl(sourceUrl)) ||
+                    (!webpageUrl.isNullOrBlank() && LinkResolver.isTikTokUrl(webpageUrl))
+                val isInstagramStream = isInstagramCdnUrl(url) ||
+                    (!sourceUrl.isNullOrBlank() && LinkResolver.isInstagramUrl(sourceUrl)) ||
+                    (!webpageUrl.isNullOrBlank() && LinkResolver.isInstagramUrl(webpageUrl))
+                val isFacebookStream = isFacebookCdnUrl(url) ||
+                    (!sourceUrl.isNullOrBlank() && LinkResolver.isFacebookUrl(sourceUrl)) ||
+                    (!webpageUrl.isNullOrBlank() && LinkResolver.isFacebookUrl(webpageUrl))
                 val mergedHeaders = LinkedHashMap<String, String>(rootHeaders.size + streamHeaders.size + 3).apply {
                     putAll(rootHeaders)
                     putAll(streamHeaders)
                     if (!streamCookies.isNullOrBlank() && keys.none { it.equals("Cookie", ignoreCase = true) }) {
                         put("Cookie", streamCookies)
                     }
-                    if (isBilibiliStream) {
-                        if (keys.none { it.equals("Referer", ignoreCase = true) }) {
-                            put("Referer", BILIBILI_DEFAULT_REFERER)
+                    when {
+                        isBilibiliStream -> {
+                            if (keys.none { it.equals("Referer", ignoreCase = true) }) {
+                                put("Referer", BILIBILI_DEFAULT_REFERER)
+                            }
+                            if (keys.none { it.equals("Origin", ignoreCase = true) }) {
+                                put("Origin", BILIBILI_DEFAULT_ORIGIN)
+                            }
+                            if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                                put("User-Agent", SHORT_LINK_USER_AGENT)
+                            }
                         }
-                        if (keys.none { it.equals("Origin", ignoreCase = true) }) {
-                            put("Origin", BILIBILI_DEFAULT_ORIGIN)
+                        isTikTokStream -> {
+                            if (keys.none { it.equals("Referer", ignoreCase = true) }) {
+                                put("Referer", TIKTOK_DEFAULT_REFERER)
+                            }
+                            if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                                put("User-Agent", SHORT_LINK_USER_AGENT)
+                            }
                         }
-                        if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                            put("User-Agent", SHORT_LINK_USER_AGENT)
+                        isInstagramStream -> {
+                            if (keys.none { it.equals("Referer", ignoreCase = true) }) {
+                                put("Referer", INSTAGRAM_DEFAULT_REFERER)
+                            }
+                        }
+                        isFacebookStream -> {
+                            if (keys.none { it.equals("Referer", ignoreCase = true) }) {
+                                put("Referer", FACEBOOK_DEFAULT_REFERER)
+                            }
                         }
                     }
                 }
@@ -1698,7 +1931,7 @@ class YtDlpEngine(
 
         /**
          * Strips playlist-only query parameters (`list`, `index`, `start_radio`, `pp`) when resolving
-         * a single YouTube watch video so yt-dlp skips playlist extraction unless requested.
+         * a single YouTube watch or Shorts video so yt-dlp skips playlist extraction unless requested.
          */
         internal fun stripPlaylistParamsForSingleVideo(rawUrl: String): String {
             val trimmed = rawUrl.trim()
@@ -1707,7 +1940,12 @@ class YtDlpEngine(
             if (!isYouTubeHost(trimmed)) return trimmed
             val rawQuery = uri.rawQuery ?: return trimmed
             val params = rawQuery.split('&').filter { it.isNotBlank() }
-            val hasVideoId = params.any { it.startsWith("v=", ignoreCase = true) && it.length > 2 }
+            val pathSegments = uri.rawPath.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
+            val isShortsPath = pathSegments.size >= 2 &&
+                (pathSegments[0].equals("shorts", ignoreCase = true) ||
+                    pathSegments[0].equals("reel", ignoreCase = true) ||
+                    pathSegments[0].equals("reels", ignoreCase = true))
+            val hasVideoId = isShortsPath || params.any { it.startsWith("v=", ignoreCase = true) && it.length > 2 }
             if (!hasVideoId) return trimmed
 
             val filtered = params.filterNot { param ->
@@ -1768,10 +2006,11 @@ class YtDlpEngine(
         /**
          * Canonicalizes yt-dlp URLs (extending [normalizeYouTubeUrl]):
          * - `youtu.be/<id>` -> `https://www.youtube.com/watch?v=<id>`
-         * - `bilibili.com`, `www.bilibili.com`, `m.bilibili.com` -> `www.bilibili.com`,
-         *   strips single language prefix before `/video/` (e.g. `/en/video/BV...` -> `/video/BV...`),
-         *   and drops tracking query parameters while preserving `p=` if present.
-         * - Leaves `bilibili.tv` URLs untouched.
+         * - YouTube Shorts/Reels (`m.youtube.com/shorts/<id>`, `/reel/<id>`) -> `https://www.youtube.com/shorts/<id>`
+         * - TikTok (`m.tiktok.com` / `tiktok.com` video/photo paths) -> `https://www.tiktok.com/...` without tracking params
+         * - Instagram (`m.instagram.com` / `instagr.am`, `/reels/<id>`) -> `https://www.instagram.com/reel/<id>` without tracking params
+         * - Facebook (`m.` / `mbasic.` / `web.` / `touch.facebook.com`, `/reels/<id>`) -> `https://www.facebook.com/...` without tracking params
+         * - Bilibili (`bilibili.com`, `www.bilibili.com`, `m.bilibili.com`) -> `www.bilibili.com` without tracking params (`bilibili.tv` untouched)
          */
         fun normalizeYtDlpUrl(rawUrl: String): String {
             val trimmed = rawUrl.trim()
@@ -1785,11 +2024,93 @@ class YtDlpEngine(
             val rawHost = parsedUri?.host?.lowercase()
                 ?: fallbackHttpUrl?.host?.lowercase()
                 ?: return trimmed
-            if (rawHost !in BILIBILI_CANONICAL_HOSTS) return trimmed
-
             val rawPath = parsedUri?.rawPath
                 ?: fallbackHttpUrl?.encodedPath
                 ?: ""
+            val rawQuery = parsedUri?.rawQuery
+                ?: fallbackHttpUrl?.encodedQuery
+                ?: ""
+            val fragment = (parsedUri?.rawFragment ?: fallbackHttpUrl?.encodedFragment)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { "#$it" }
+                .orEmpty()
+            val explicitPort = parsedUri?.port ?: fallbackHttpUrl?.port?.takeIf {
+                (fallbackHttpUrl.scheme == "https" && it != 443) || (fallbackHttpUrl.scheme == "http" && it != 80)
+            } ?: -1
+            val portPart = if (explicitPort > 0) ":$explicitPort" else ""
+
+            if (rawHost in YOUTUBE_SHORTS_HOSTS) {
+                val segments = rawPath.trim('/').split('/').filter { it.isNotBlank() }
+                if (segments.size >= 2 &&
+                    (segments[0].equals("shorts", ignoreCase = true) ||
+                        segments[0].equals("reel", ignoreCase = true) ||
+                        segments[0].equals("reels", ignoreCase = true))
+                ) {
+                    val keptParams = rawQuery.split('&').filter { param ->
+                        if (param.isBlank()) return@filter false
+                        val key = param.substringBefore('=').lowercase()
+                        key != "si" && key != "feature"
+                    }
+                    val queryStr = if (keptParams.isNotEmpty()) "?${keptParams.joinToString("&")}" else ""
+                    return "https://www.youtube.com$portPart/shorts/${segments[1]}$queryStr$fragment"
+                }
+                return trimmed
+            }
+
+            if (rawHost in TIKTOK_CANONICAL_HOSTS) {
+                val segments = rawPath.trim('/').split('/').filter { it.isNotBlank() }
+                val isContentPath = segments.size >= 3 &&
+                    (segments[1].equals("video", ignoreCase = true) || segments[1].equals("photo", ignoreCase = true)) ||
+                    (segments.size >= 2 && segments[0].equals("v", ignoreCase = true))
+                if (!isContentPath) return trimmed
+                val keptParams = rawQuery.split('&').filter { param ->
+                    if (param.isBlank()) return@filter false
+                    val key = param.substringBefore('=').lowercase()
+                    key !in TIKTOK_TRACKING_PARAMS && !key.startsWith("utm_") && !key.startsWith("share_")
+                }
+                val cleanPath = "/" + segments.joinToString("/")
+                val queryStr = if (keptParams.isNotEmpty()) "?${keptParams.joinToString("&")}" else ""
+                return "https://www.tiktok.com$portPart$cleanPath$queryStr$fragment"
+            }
+
+            if (rawHost in INSTAGRAM_CANONICAL_HOSTS) {
+                val segments = rawPath.trim('/').split('/').filter { it.isNotBlank() }
+                val normalizedPath = when {
+                    segments.size >= 2 && segments[0].equals("reels", ignoreCase = true) ->
+                        "/reel/${segments.drop(1).joinToString("/")}/"
+                    rawPath.isNotEmpty() -> rawPath
+                    else -> "/"
+                }
+                val keptParams = rawQuery.split('&').filter { param ->
+                    if (param.isBlank()) return@filter false
+                    val key = param.substringBefore('=').lowercase()
+                    key !in INSTAGRAM_TRACKING_PARAMS && !key.startsWith("utm_")
+                }
+                val queryStr = if (keptParams.isNotEmpty()) "?${keptParams.joinToString("&")}" else ""
+                return "https://www.instagram.com$portPart$normalizedPath$queryStr$fragment"
+            }
+
+            if (rawHost in FACEBOOK_CANONICAL_HOSTS) {
+                val segments = rawPath.trim('/').split('/').filter { it.isNotBlank() }
+                val normalizedPath = when {
+                    segments.size >= 2 && segments[0].equals("reels", ignoreCase = true) ->
+                        "/reel/${segments.drop(1).joinToString("/")}"
+                    rawPath.isNotEmpty() -> rawPath
+                    else -> "/"
+                }
+                val keptParams = rawQuery.split('&').filter { param ->
+                    if (param.isBlank()) return@filter false
+                    val key = param.substringBefore('=').lowercase()
+                    key !in FACEBOOK_TRACKING_PARAMS &&
+                        !key.startsWith("utm_") &&
+                        !key.startsWith("__cft__")
+                }
+                val queryStr = if (keptParams.isNotEmpty()) "?${keptParams.joinToString("&")}" else ""
+                return "https://www.facebook.com$portPart$normalizedPath$queryStr$fragment"
+            }
+
+            if (rawHost !in BILIBILI_CANONICAL_HOSTS) return trimmed
+
             val strippedLangPath = BILIBILI_LANG_VIDEO_PREFIX_REGEX.replaceFirst(rawPath, "")
             val isVideoPath = strippedLangPath.startsWith("/video/", ignoreCase = true) ||
                 strippedLangPath.equals("/video", ignoreCase = true)
@@ -1799,9 +2120,6 @@ class YtDlpEngine(
                 strippedLangPath
             }
 
-            val rawQuery = parsedUri?.rawQuery
-                ?: fallbackHttpUrl?.encodedQuery
-                ?: ""
             val keptParams = if (rawQuery.isBlank()) {
                 emptyList()
             } else {
@@ -1823,14 +2141,6 @@ class YtDlpEngine(
             }
 
             val queryStr = if (keptParams.isNotEmpty()) "?${keptParams.joinToString("&")}" else ""
-            val fragment = (parsedUri?.rawFragment ?: fallbackHttpUrl?.encodedFragment)
-                ?.takeIf { it.isNotBlank() }
-                ?.let { "#$it" }
-                .orEmpty()
-            val explicitPort = parsedUri?.port ?: fallbackHttpUrl?.port?.takeIf {
-                (fallbackHttpUrl.scheme == "https" && it != 443) || (fallbackHttpUrl.scheme == "http" && it != 80)
-            } ?: -1
-            val portPart = if (explicitPort > 0) ":$explicitPort" else ""
             return "https://www.bilibili.com$portPart$normalizedPath$queryStr$fragment"
         }
 
@@ -1841,18 +2151,47 @@ class YtDlpEngine(
             return host in BILIBILI_SHORT_HOSTS
         }
 
+        internal fun isExpandableShortUrl(rawUrl: String): Boolean {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isBlank()) return false
+            val uri = runCatching { URI(trimmed) }.getOrNull()
+            val httpUrl = if (uri == null) trimmed.toHttpUrlOrNull() else null
+            val host = (uri?.host ?: httpUrl?.host)?.lowercase()?.removePrefix("www.") ?: return false
+            val path = (uri?.rawPath ?: httpUrl?.encodedPath).orEmpty().lowercase()
+            return when {
+                host in BILIBILI_SHORT_HOSTS -> true
+                host in TIKTOK_SHORT_HOSTS -> true
+                host == "tiktok.com" && path.startsWith("/t/") -> true
+                host == "tiktokv.com" && path.startsWith("/share/") -> true
+                host in FACEBOOK_SHORT_HOSTS -> true
+                host.endsWith("facebook.com") && path.startsWith("/share/") -> true
+                host == "instagr.am" -> true
+                host.endsWith("instagram.com") && path.startsWith("/share/") -> true
+                else -> false
+            }
+        }
+
+        internal fun isLoginOrBlockedRedirect(url: String): Boolean {
+            val trimmed = url.trim()
+            val path = (runCatching { URI(trimmed).rawPath }.getOrNull()
+                ?: trimmed.toHttpUrlOrNull()?.encodedPath
+                ?: "").lowercase()
+            return LOGIN_REDIRECT_PATH_MARKERS.any { marker -> path.contains(marker) }
+        }
+
         /**
-         * Expands `bili2233.cn` / `b23.tv` short links up to [maxHops] redirects using non-following
-         * HEAD requests (falling back to GET without reading the body when HEAD does not return 3xx).
+         * Expands short/share links (`bili2233.cn`, `b23.tv`, `vt.tiktok.com`, `vm.tiktok.com`,
+         * `tiktok.com/t/...`, `fb.watch`, `fb.com`, `facebook.com/share/...`, `instagr.am`,
+         * `instagram.com/share/...`) up to [maxHops] redirects without following into login walls.
          * Falls back cleanly to [rawUrl] if expansion fails.
          */
-        internal fun expandBilibiliShortUrl(
+        internal fun expandShortUrl(
             rawUrl: String,
             httpClient: OkHttpClient,
             maxHops: Int = MAX_SHORT_LINK_HOPS
         ): String {
             val trimmed = rawUrl.trim()
-            if (trimmed.isBlank() || !isBilibiliShortHost(trimmed)) return trimmed
+            if (trimmed.isBlank() || !isExpandableShortUrl(trimmed)) return trimmed
 
             val noFollowClient = httpClient.newBuilder()
                 .followRedirects(false)
@@ -1864,7 +2203,7 @@ class YtDlpEngine(
             return runCatching {
                 var current = trimmed
                 for (hop in 0 until maxHops) {
-                    if (!isBilibiliShortHost(current)) break
+                    if (!isExpandableShortUrl(current)) break
 
                     var location: String? = null
                     var baseHttpUrl: HttpUrl? = null
@@ -1892,7 +2231,7 @@ class YtDlpEngine(
                             baseHttpUrl = resp.request.url
                             if (resp.code in 300..399) {
                                 location = resp.header("Location")?.trim()?.takeIf { it.isNotEmpty() }
-                            } else if (resp.isSuccessful) {
+                            } else if (resp.isSuccessful && isBilibiliShortHost(current)) {
                                 val snippet = runCatching {
                                     resp.body?.source()?.let { src ->
                                         src.request(16_384L)
@@ -1909,11 +2248,25 @@ class YtDlpEngine(
                     val rawLoc = location ?: break
                     val nextUrl = baseHttpUrl?.resolve(rawLoc)?.toString()
                         ?: runCatching { URI(current).resolve(rawLoc).toString() }.getOrNull()
-                    if (nextUrl.isNullOrBlank() || nextUrl == current) break
+                    if (nextUrl.isNullOrBlank() || nextUrl == current || isLoginOrBlockedRedirect(nextUrl)) break
                     current = nextUrl
                 }
                 current
             }.getOrElse { trimmed }
+        }
+
+        /**
+         * Expands `bili2233.cn` / `b23.tv` short links up to [maxHops] redirects.
+         * Falls back cleanly to [rawUrl] if expansion fails.
+         */
+        internal fun expandBilibiliShortUrl(
+            rawUrl: String,
+            httpClient: OkHttpClient,
+            maxHops: Int = MAX_SHORT_LINK_HOPS
+        ): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isBlank() || !isBilibiliShortHost(trimmed)) return trimmed
+            return expandShortUrl(trimmed, httpClient, maxHops)
         }
 
         internal fun buildFailureMessage(

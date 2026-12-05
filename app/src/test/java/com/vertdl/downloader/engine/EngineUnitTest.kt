@@ -3321,4 +3321,246 @@ class EngineUnitTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `social video URLs from Facebook, Instagram, YouTube Shorts, and TikTok are detected as YTDLP`() {
+        val resolver = LinkResolver(OkHttpClient())
+        val platformCases = listOf(
+            Triple("https://www.youtube.com/shorts/dQw4w9WgXcQ?si=abc", "YouTube Shorts", "YouTube Short"),
+            Triple("https://m.youtube.com/shorts/dQw4w9WgXcQ?feature=share", "YouTube Shorts", "YouTube Short"),
+            Triple("https://www.youtube.com/reel/dQw4w9WgXcQ", "YouTube Shorts", "YouTube Short"),
+            Triple("https://www.tiktok.com/@creator/video/7123456789012345678", "TikTok", "TikTok Video"),
+            Triple("https://vt.tiktok.com/ZS2abc123/", "TikTok", "TikTok Video"),
+            Triple("https://vm.tiktok.com/ZM6xyz123/", "TikTok", "TikTok Video"),
+            Triple("https://m.tiktok.com/v/7123456789012345678.html", "TikTok", "TikTok Video"),
+            Triple("https://www.tiktok.com/t/ZT8abc123/", "TikTok", "TikTok Video"),
+            Triple("https://www.tiktokv.com/share/video/7123456789012345678/", "TikTok", "TikTok Video"),
+            Triple("https://www.instagram.com/reel/C9abc123XYZ/?igsh=MTIzNA==", "Instagram", "Instagram Reel"),
+            Triple("https://www.instagram.com/reels/C9abc123XYZ/", "Instagram", "Instagram Reel"),
+            Triple("https://www.instagram.com/share/reel/BA12345/", "Instagram", "Instagram Reel"),
+            Triple("https://www.instagram.com/p/C9abc123XYZ/", "Instagram", "Instagram Video"),
+            Triple("https://instagr.am/reel/C9abc123XYZ/", "Instagram", "Instagram Reel"),
+            Triple("https://www.facebook.com/reel/123456789012345", "Facebook", "Facebook Reel"),
+            Triple("https://www.facebook.com/share/r/1AbCdEfGh/?mibextid=wwXIfr", "Facebook", "Facebook Reel"),
+            Triple("https://m.facebook.com/watch/?v=123456789012345", "Facebook", "Facebook Video"),
+            Triple("https://fb.watch/u1234abcd/", "Facebook", "Facebook Video"),
+            Triple("https://web.facebook.com/page/videos/123456789012345/", "Facebook", "Facebook Video")
+        )
+
+        platformCases.forEach { (url, expectedPlatform, expectedPlaceholder) ->
+            assertTrue("Expected isYtDlpUrl true for $url", LinkResolver.isYtDlpUrl(url))
+            assertEquals("Expected YTDLP sourceType for $url", SourceType.YTDLP, resolver.detectSourceType(url))
+            assertEquals("Expected BatchUrlParser YTDLP for $url", SourceType.YTDLP, BatchUrlParser.detectSourceType(url))
+            assertEquals("Expected platform label for $url", expectedPlatform, LinkResolver.detectVideoPlatformLabel(url))
+            assertEquals("Expected placeholder title for $url", expectedPlaceholder, YtDlpEngine.placeholderTitleForUrl(url))
+            assertTrue("Expected clipboard detector hit for $url", ClipboardLinkDetector.isLikelyDownloadLink(url))
+            assertFalse("AdBlocker should not block $url", AdBlocker.shouldBlock(url, isMainFrame = true))
+        }
+
+        // Spoofed domains and direct CDN video URLs must NOT be misclassified as YTDLP
+        val nonYtDlpUrls = listOf(
+            "https://evil-tiktok.com/video.mp4",
+            "https://evil-instagram.com/reel/123",
+            "https://evil-facebook.com/watch/?v=123",
+            "https://google.com/?q=tiktok.com",
+            "https://video.xx.fbcdn.net/v/t42.1790-2/clip_n.mp4",
+            "https://scontent.cdninstagram.com/v/t50.2886-16/reel.mp4",
+            "https://v16-webapp-prime.tiktokcdn.com/video/tos/clip.mp4"
+        )
+        nonYtDlpUrls.forEach { url ->
+            assertFalse("Expected isYtDlpUrl false for $url", LinkResolver.isYtDlpUrl(url))
+            assertEquals(SourceType.DIRECT, resolver.detectSourceType(url))
+        }
+    }
+
+    @Test
+    fun `normalizeYtDlpUrl and stripPlaylistParams canonicalize Shorts, TikTok, Instagram, and Facebook URLs`() {
+        assertEquals(
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+            YtDlpEngine.normalizeYtDlpUrl("https://m.youtube.com/shorts/dQw4w9WgXcQ?si=abc123&feature=share")
+        )
+        assertEquals(
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+            YtDlpEngine.normalizeYtDlpUrl("https://www.youtube.com/reel/dQw4w9WgXcQ/?si=xyz")
+        )
+        assertEquals(
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ?t=12",
+            YtDlpEngine.stripPlaylistParamsForSingleVideo("https://www.youtube.com/shorts/dQw4w9WgXcQ?list=PL999&index=3&t=12&pp=abc")
+        )
+        assertEquals(
+            "https://www.tiktok.com/@creator/video/7123456789012345678",
+            YtDlpEngine.normalizeYtDlpUrl(
+                "https://m.tiktok.com/@creator/video/7123456789012345678?_t=8abc&_r=1&is_from_webapp=1&sender_device=pc&utm_source=copy"
+            )
+        )
+        assertEquals(
+            "https://www.instagram.com/reel/C9abc123XYZ/?img_index=2",
+            YtDlpEngine.normalizeYtDlpUrl(
+                "https://instagr.am/reels/C9abc123XYZ/?igsh=MTIzNA==&utm_source=ig_web_copy_link&img_index=2"
+            )
+        )
+        assertEquals(
+            "https://www.facebook.com/reel/123456789012345?v=123456789012345",
+            YtDlpEngine.normalizeYtDlpUrl(
+                "https://m.facebook.com/reels/123456789012345?mibextid=wwXIfr&rdid=abc&fbclid=xyz&v=123456789012345&__cft__[0]=secret"
+            )
+        )
+    }
+
+    @Test
+    fun `expandShortUrl expands TikTok and Facebook short links and blocks login-wall redirects`() {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/ZS2tiktok/" -> MockResponse()
+                        .setResponseCode(302)
+                        .addHeader(
+                            "Location",
+                            "https://www.tiktok.com/@creator/video/7123456789012345678?_t=abc&is_from_webapp=1"
+                        )
+                    "/fbwatch123/" -> MockResponse()
+                        .setResponseCode(302)
+                        .addHeader(
+                            "Location",
+                            "https://m.facebook.com/reel/987654321/?mibextid=wwXIfr"
+                        )
+                    "/share/reel/IGLOGIN/" -> MockResponse()
+                        .setResponseCode(302)
+                        .addHeader(
+                            "Location",
+                            "https://www.instagram.com/accounts/login/?next=/reel/C9abc123XYZ/"
+                        )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        try {
+            val loopbackDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    listOf(InetAddress.getByName("127.0.0.1"))
+            }
+            val loopbackClient = OkHttpClient.Builder().dns(loopbackDns).build()
+            val port = server.port
+
+            val tiktokExpanded = YtDlpEngine.expandShortUrl("http://vt.tiktok.com:$port/ZS2tiktok/", loopbackClient)
+            assertEquals(
+                "https://www.tiktok.com/@creator/video/7123456789012345678",
+                YtDlpEngine.normalizeYtDlpUrl(tiktokExpanded)
+            )
+
+            val fbExpanded = YtDlpEngine.expandShortUrl("http://fb.watch:$port/fbwatch123/", loopbackClient)
+            assertEquals(
+                "https://www.facebook.com/reel/987654321/",
+                YtDlpEngine.normalizeYtDlpUrl(fbExpanded)
+            )
+
+            val igShareUrl = "http://www.instagram.com:$port/share/reel/IGLOGIN/"
+            val igExpanded = YtDlpEngine.expandShortUrl(igShareUrl, loopbackClient)
+            assertEquals(igShareUrl, igExpanded)
+            assertTrue(YtDlpEngine.isLoginOrBlockedRedirect("https://www.instagram.com/accounts/login/?next=/reel/123"))
+            assertTrue(YtDlpEngine.isLoginOrBlockedRedirect("https://www.facebook.com/login.php?next=foo"))
+            assertTrue(
+                YtDlpEngine.isExpandableShortUrl(
+                    "https://www.facebook.com/share/r/1AbCdEfGh/?mibextid=wwXIfr&__cft__[0]=abc"
+                )
+            )
+            assertEquals(
+                "Facebook Reel",
+                YtDlpEngine.placeholderTitleForUrl(
+                    "https://www.facebook.com/reel/1234567890/?__cft__[0]=abc"
+                )
+            )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `yt-dlp forwards cookies via temporary Netscape file, cleans up, sets social headers, and formats auth errors`() = runTest {
+        val context = mockk<android.content.Context>(relaxed = true)
+        val tmpDir = Files.createTempDirectory("vertdl_social_cookies_test").toFile()
+        try {
+            val observedCommands = CopyOnWriteArrayList<List<String>>()
+            var cookieFileContentDuringExec: String? = null
+            var cookieFileRef: File? = null
+
+            val engine = YtDlpEngine(
+                context = context,
+                requestExecutor = { req, _, callback ->
+                    val cmd = req.buildCommand()
+                    observedCommands.add(cmd)
+                    val cookiesIdx = cmd.indexOf("--cookies")
+                    if (cookiesIdx >= 0 && cookiesIdx + 1 < cmd.size) {
+                        val cf = File(cmd[cookiesIdx + 1])
+                        cookieFileRef = cf
+                        if (cf.exists()) {
+                            cookieFileContentDuringExec = cf.readText()
+                        }
+                    }
+                    val outIdx = cmd.indexOf("-o")
+                    val stage = File(cmd[outIdx + 1]).parentFile!!
+                    val outFile = File(stage, "Instagram Reel Demo.mp4").apply {
+                        writeBytes(ByteArray(2048) { 7 })
+                    }
+                    callback(100f, 0L, "[download] Destination: ${outFile.absolutePath}")
+                    YtDlpExecResult(out = "", err = "", exitCode = 0)
+                },
+                versionProvider = { "2026.12.01" }
+            )
+
+            val result = engine.download(
+                taskId = "ig_cookie_test",
+                originalUrl = "https://www.instagram.com/reels/C9abc123XYZ/?igsh=abc",
+                stagingDir = tmpDir,
+                customHeaders = mapOf("Cookie" to "sessionid=tok_123; csrftoken=csrf_456")
+            ) {}
+
+            assertEquals(1, observedCommands.size)
+            assertTrue(observedCommands[0].contains("--cookies"))
+            assertTrue(observedCommands[0].contains("https://www.instagram.com/reel/C9abc123XYZ/"))
+            assertNotNull(cookieFileContentDuringExec)
+            assertTrue(cookieFileContentDuringExec!!.contains("# Netscape HTTP Cookie File"))
+            assertTrue(cookieFileContentDuringExec!!.contains(".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\ttok_123"))
+            assertTrue(cookieFileContentDuringExec!!.contains(".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tcsrf_456"))
+            // Cookie file must be deleted after execution and never returned as media/subtitle
+            assertNotNull(cookieFileRef)
+            assertFalse("Temporary cookie file should be cleaned up", cookieFileRef!!.exists())
+            assertEquals("Instagram Reel Demo.mp4", result.primaryFile.name)
+            assertEquals(1, result.mediaFiles.size)
+            assertTrue(result.subtitleFiles.isEmpty())
+
+            // Fast-path JSON adds default social Referer and supports TikTok bytevc1 codec in MP4
+            val tiktokJson = """
+                {
+                  "title": "Cool TikTok",
+                  "webpage_url": "https://www.tiktok.com/@creator/video/7123456",
+                  "protocol": "https",
+                  "ext": "mp4",
+                  "vcodec": "bytevc1",
+                  "acodec": "mp4a.40.2",
+                  "url": "https://v16-webapp.tiktokcdn.com/video/tos/clip.mp4"
+                }
+            """.trimIndent()
+            val parsedTikTok = YtDlpEngine.parseFastPathJson(tiktokJson, "https://www.tiktok.com/@creator/video/7123456")
+            assertTrue(parsedTikTok is YtDlpJsonParseResult.Eligible)
+            val stream = (parsedTikTok as YtDlpJsonParseResult.Eligible).plan.streams.single()
+            assertEquals("https://www.tiktok.com/", stream.headers["Referer"])
+            assertTrue(YtDlpEngine.isStreamMp4Compatible(stream))
+
+            // Login/rate-limit yt-dlp errors give actionable Browser tab sign-in guidance
+            val authErr = LinkResolutionException(
+                FailureCategory.RESOLVER_FAILED,
+                "yt-dlp",
+                "yt-dlp (2026.12.01): ERROR: [Instagram] C9abc: Requested content is not available, rate-limit reached or login required."
+            )
+            val formatted = DownloadErrorFormatter.format(authErr).toDisplayMessage()
+            assertTrue(formatted.contains("Browser tab"))
+            assertTrue(formatted.contains("Grab Current Page"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

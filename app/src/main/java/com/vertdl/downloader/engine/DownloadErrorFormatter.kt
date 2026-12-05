@@ -61,7 +61,19 @@ object DownloadErrorFormatter {
                     title = "Resolver failed (${throwable.sourceLabel})",
                     detail = detailText,
                     nextStep = if (throwable.sourceLabel == "yt-dlp") {
-                        "Verify the URL and network/proxy connection, then tap Retry."
+                        val lowerDetail = detailText.lowercase()
+                        val looksLikeAuthOrRateLimit = lowerDetail.contains("login required") ||
+                            lowerDetail.contains("sign in") ||
+                            lowerDetail.contains("cookies") ||
+                            lowerDetail.contains("rate-limit") ||
+                            lowerDetail.contains("registered users") ||
+                            lowerDetail.contains("not granting access") ||
+                            lowerDetail.contains("private video")
+                        if (looksLikeAuthOrRateLimit) {
+                            "Sign in to this site in the Browser tab and tap Grab Current Page, or update yt-dlp Nightly in Settings, then tap Retry."
+                        } else {
+                            "Verify the URL and network/proxy connection, then tap Retry."
+                        }
                     } else {
                         "Verify the URL (and password if GoFile is protected), then tap Retry."
                     }

@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.vertdl.downloader.engine.browser.AdBlocker
+import com.vertdl.downloader.engine.protocol.YtDlpEngine
 import com.vertdl.downloader.engine.resolver.LinkResolver
 import com.vertdl.downloader.ui.SniffedLink
 import java.io.ByteArrayInputStream
@@ -167,6 +168,22 @@ fun BrowserSnifferScreen(
                             }
                         )
                         AssistChip(
+                            onClick = { navigateTo("https://m.youtube.com/shorts") },
+                            label = { Text("YT Shorts") }
+                        )
+                        AssistChip(
+                            onClick = { navigateTo("https://www.tiktok.com/") },
+                            label = { Text("TikTok") }
+                        )
+                        AssistChip(
+                            onClick = { navigateTo("https://www.instagram.com/reels/") },
+                            label = { Text("Instagram") }
+                        )
+                        AssistChip(
+                            onClick = { navigateTo("https://m.facebook.com/reel/") },
+                            label = { Text("Facebook") }
+                        )
+                        AssistChip(
                             onClick = { navigateTo("https://gofile.io/") },
                             label = { Text("GoFile.io") }
                         )
@@ -178,10 +195,21 @@ fun BrowserSnifferScreen(
                             addressText.contains("gofile.io/d/", ignoreCase = true) ||
                             LinkResolver.isYtDlpUrl(addressText)
                         ) {
+                            val platformLabel = LinkResolver.detectVideoPlatformLabel(addressText)
                             AssistChip(
-                                onClick = { onGrabUrl(addressText, emptyMap()) },
+                                onClick = {
+                                    val targetUrl = webViewRef?.url?.takeIf { it.isNotBlank() } ?: addressText
+                                    val cookie = YtDlpEngine.collectWebViewCookiesForUrl(targetUrl)
+                                    val ua = webViewRef?.settings?.userAgentString
+                                    val pageHeaders = buildMap {
+                                        if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                                        if (!ua.isNullOrBlank()) put("User-Agent", ua)
+                                        if (targetUrl.startsWith("http", ignoreCase = true)) put("Referer", targetUrl)
+                                    }
+                                    onGrabUrl(targetUrl, pageHeaders)
+                                },
                                 leadingIcon = { Icon(Icons.Default.Download, null) },
-                                label = { Text("Grab Current Page") }
+                                label = { Text(platformLabel?.let { "Grab $it" } ?: "Grab Current Page") }
                             )
                         }
                     }
@@ -216,6 +244,13 @@ fun BrowserSnifferScreen(
                         webViewClient = object : WebViewClient() {
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 if (!url.isNullOrBlank()) {
+                                    addressText = url
+                                }
+                            }
+
+                            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                super.doUpdateVisitedHistory(view, url, isReload)
+                                if (!url.isNullOrBlank() && url.startsWith("http", ignoreCase = true)) {
                                     addressText = url
                                 }
                             }
@@ -366,7 +401,7 @@ fun BrowserSnifferScreen(
                 Spacer(Modifier.height(8.dp))
                 if (sniffedLinks.isEmpty()) {
                     Text(
-                        text = "Browse Mega.nz, GoFile.io, or any video page. Downloadable streams and files will appear here automatically.",
+                        text = "Browse YouTube Shorts, TikTok, Instagram, Facebook, Mega, or GoFile. Tap Grab above for reels/videos, or pick detected streams here.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 28.dp)
