@@ -7,11 +7,11 @@ plugins {
 }
 
 android {
-    namespace = "com.ghostmedia.downloader"
+    namespace = "com.vertdl.downloader"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.ghostmedia.downloader"
+        applicationId = "com.vertdl.downloader"
         minSdk = 26
         targetSdk = 35
         versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 2

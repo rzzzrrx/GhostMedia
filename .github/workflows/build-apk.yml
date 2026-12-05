@@ -67,28 +67,28 @@ jobs:
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           mkdir -p dist
 
-          cp app/build/outputs/apk/debug/*.apk dist/GhostMedia-debug.apk
+          cp app/build/outputs/apk/debug/*.apk dist/vert-dl-debug.apk
           "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$UNSIGNED_APK" /tmp/aligned-release.apk
           "$BUILD_TOOLS_DIR/apksigner" sign \
             --key /tmp/release_key.pk8 \
             --cert /tmp/release_cert.pem \
-            --out dist/GhostMedia-release.apk \
+            --out dist/vert-dl-release.apk \
             /tmp/aligned-release.apk
-          "$BUILD_TOOLS_DIR/apksigner" verify --print-certs dist/GhostMedia-release.apk
+          "$BUILD_TOOLS_DIR/apksigner" verify --print-certs dist/vert-dl-release.apk
           rm -f /tmp/release_rsa.pem /tmp/release_key.pk8 /tmp/release_cert.pem /tmp/aligned-release.apk
           ls -lh dist/
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GhostMedia-debug-apk
-          path: dist/GhostMedia-debug.apk
+          name: vert-dl-debug-apk
+          path: dist/vert-dl-debug.apk
 
       - name: Upload Signed Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GhostMedia-release-apk
-          path: dist/GhostMedia-release.apk
+          name: vert-dl-release-apk
+          path: dist/vert-dl-release.apk
 
       - name: Publish APKs to GitHub Release
         if: github.event_name != 'pull_request'
@@ -100,7 +100,7 @@ jobs:
             TAG="${{ github.ref_name }}"
           fi
           gh release delete "$TAG" --yes || true
-          gh release create "$TAG" dist/GhostMedia-release.apk dist/GhostMedia-debug.apk \
+          gh release create "$TAG" dist/vert-dl-release.apk dist/vert-dl-debug.apk \
             --target "${{ github.sha }}" \
-            --title "GhostMedia $TAG (build ${{ github.run_number }})" \
-            --notes "Built-in FFmpeg + 1DM/Ghost-Downloader-3 segmented engine (Mega.nz & GoFile.io). Install \`GhostMedia-release.apk\` directly on Android."
+            --title "vert-dl $TAG (build ${{ github.run_number }})" \
+            --notes "Built-in FFmpeg + segmented download engine (YouTube, Bilibili, Mega.nz & GoFile.io). Install \`vert-dl-release.apk\` directly on Android."

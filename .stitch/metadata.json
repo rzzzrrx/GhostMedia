@@ -1,0 +1,17 @@
+{
+  "projectId": "986003891670322052",
+  "title": "vert-dl",
+  "designSystem": {
+    "assetId": "cb6c57c33c654ff696391792d169e97b",
+    "name": "assets/cb6c57c33c654ff696391792d169e97b",
+    "displayName": "vert-dl"
+  },
+  "screens": [
+    {
+      "id": "7bde9cdce188486a986f0163df0e3f7e",
+      "title": "vert-dl Downloads Queue",
+      "deviceType": "MOBILE",
+      "htmlPath": ".stitch/designs/vert-dl-downloads.html"
+    }
+  ]
+}

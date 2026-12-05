@@ -1,13 +1,13 @@
-# GhostMedia
+# vert-dl
 
-[![Build Android APK](https://github.com/rzzzrrx/GhostMedia/actions/workflows/build-apk.yml/badge.svg)](https://github.com/rzzzrrx/GhostMedia/actions/workflows/build-apk.yml)
-[![Latest Release](https://img.shields.io/github/v/release/rzzzrrx/GhostMedia?label=release)](https://github.com/rzzzrrx/GhostMedia/releases/latest)
+[![Build Android APK](https://github.com/rzzzrrx/vert-dl/actions/workflows/build-apk.yml/badge.svg)](https://github.com/rzzzrrx/vert-dl/actions/workflows/build-apk.yml)
+[![Latest Release](https://img.shields.io/github/v/release/rzzzrrx/vert-dl?label=release)](https://github.com/rzzzrrx/vert-dl/releases/latest)
 ![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026–35)-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.1-7F52FF?logo=kotlin&logoColor=white)
 ![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
-A native Android multi-threaded download manager and offline **FFmpeg** audio studio built with Kotlin and Jetpack Compose. Inspired by **1DM** and **Ghost-Downloader-3**, GhostMedia combines a work-stealing segmented HTTP engine with `yt-dlp` extraction, HLS/DASH stream capture, native **Mega.nz** / **GoFile.io** resolvers, and offline media conversion.
+A native Android multi-threaded download manager and offline **FFmpeg** audio studio built with Kotlin and Jetpack Compose. Inspired by **1DM** and **Ghost-Downloader-3**, **vert-dl** combines a work-stealing segmented HTTP engine with `yt-dlp` extraction, HLS/DASH stream capture, native **Mega.nz** / **GoFile.io** resolvers, offline media conversion, and calm Day/Night themes.
 
 ---
 
@@ -31,8 +31,8 @@ A native Android multi-threaded download manager and offline **FFmpeg** audio st
 
 ### Built-in Offline FFmpeg Audio Studio
 - Powered by `ffmpeg-kit-full` 8.1.9 (Android 15 / SDK 35 & 16 KB page-size compatible) with `FFprobe` media inspection.
-- Auto-converts finished video downloads or converts any local media file to **M4A (AAC, default)**, **MP3 (LAME)**, **OPUS**, **FLAC (Lossless)**, or **WAV (PCM 16-bit)** with configurable bitrates and optional source cleanup.
-- Exports organized outputs via `MediaStore` into `Download/GhostMedia/` (`Videos`, `Musics`, `Compressed`, `Others`, and `Converted`).
+- Optionally auto-converts finished video downloads (off by default) or converts any local media file to **M4A (AAC, default)**, **MP3 (LAME)**, **OPUS**, **FLAC (Lossless)**, or **WAV (PCM 16-bit)** with configurable bitrates and optional source cleanup.
+- Exports organized outputs via `MediaStore` into `Download/vert-dl/` (`Videos`, `Musics`, `Compressed`, `Others`, and `Converted`).
 
 ### Browser Sniffer, Grabber & Utilities
 - **In-App Browser Sniffer & AdBlocker**: Detects downloadable media URLs and `DownloadListener` triggers with cookies/referer headers while filtering ad/tracker hosts.
@@ -43,9 +43,9 @@ A native Android multi-threaded download manager and offline **FFmpeg** audio st
 
 ## Download
 
-Pre-built signed release APKs are published on the [GitHub Releases](https://github.com/rzzzrrx/GhostMedia/releases/latest) page:
+Pre-built signed release APKs are published on the [GitHub Releases](https://github.com/rzzzrrx/vert-dl/releases/latest) page:
 
-1. Download `GhostMedia-release.apk` from the latest release.
+1. Download `vert-dl-release.apk` from the latest release.
 2. Install it on an Android 8.0+ (API 26+) device (`arm64-v8a`, `armeabi-v7a`, or `x86_64`).
 
 ---
@@ -65,8 +65,8 @@ Pre-built signed release APKs are published on the [GitHub Releases](https://git
 **Requirements:** JDK 17, Android SDK 35, Gradle 8.11.1+ (or Android Studio Ladybug / Meerkat+)
 
 ```bash
-git clone https://github.com/rzzzrrx/GhostMedia.git
-cd GhostMedia
+git clone https://github.com/rzzzrrx/vert-dl.git
+cd vert-dl
 
 # Run unit tests
 ./gradlew testDebugUnitTest

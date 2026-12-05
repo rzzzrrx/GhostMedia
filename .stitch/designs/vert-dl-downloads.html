@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+
+<html lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>vert-dl — Downloads</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "error": "#ba1a1a",
+            "on-tertiary-container": "#ffd9cf",
+            "on-primary-fixed-variant": "#005046",
+            "on-error-container": "#93000a",
+            "primary-container": "#2b6e63",
+            "soft-clay-rose": "#D97A7A",
+            "warm-amber": "#B87D3B",
+            "linen-surface": "#F8F7F4",
+            "on-primary": "#ffffff",
+            "soft-mist": "#E6E8E6",
+            "secondary-fixed": "#dbe5de",
+            "muted-terracotta": "#B84A4A",
+            "secondary-container": "#dbe5de",
+            "on-primary-container": "#abeedf",
+            "calm-sage-success": "#3E8E68",
+            "soft-pebble": "#EAE8E2",
+            "on-tertiary-fixed-variant": "#6d3829",
+            "elevated-slate": "#1A1E1D",
+            "deep-pine-tint": "#1E332F",
+            "inverse-surface": "#2e3130",
+            "on-surface-variant": "#3f4946",
+            "surface-container": "#eceeec",
+            "surface-container-highest": "#e1e3e1",
+            "soft-emerald-success": "#6BC297",
+            "surface-variant": "#e1e3e1",
+            "error-container": "#ffdad6",
+            "on-tertiary": "#ffffff",
+            "on-primary-fixed": "#00201b",
+            "on-secondary-container": "#5d6661",
+            "deep-graphite": "#121514",
+            "primary-fixed": "#adefe1",
+            "on-tertiary-fixed": "#370e04",
+            "inverse-on-surface": "#eff1ef",
+            "on-secondary": "#ffffff",
+            "primary": "#07554b",
+            "surface": "#f8faf8",
+            "dark-slate-track": "#2C3330",
+            "stone-whisper": "#DCDAD3",
+            "mist-sage": "#DCECE8",
+            "outline-variant": "#bfc9c5",
+            "deep-slate-ink": "#1C211F",
+            "tertiary-container": "#905443",
+            "on-secondary-fixed-variant": "#404944",
+            "pale-seafoam-ink": "#C5E6DF",
+            "muted-sand-amber": "#D6A468",
+            "on-surface": "#191c1b",
+            "calm-pewter": "#949E99",
+            "inverse-primary": "#91d3c5",
+            "warm-alabaster": "#F2F1ED",
+            "secondary-fixed-dim": "#bfc9c2",
+            "tertiary-fixed-dim": "#ffb5a0",
+            "background": "#f8faf8",
+            "primary-fixed-dim": "#91d3c5",
+            "subtle-slate-line": "#2C3330",
+            "on-error": "#ffffff",
+            "surface-container-high": "#e6e9e7",
+            "deep-pine-ink": "#143D36",
+            "tertiary": "#743d2d",
+            "secondary": "#57605b",
+            "soft-charcoal": "#232826",
+            "outline": "#6f7976",
+            "on-background": "#191c1b",
+            "surface-dim": "#d8dbd8",
+            "muted-seafoam-sage": "#6BB5A6",
+            "muted-clay": "#E1DFD8",
+            "on-secondary-fixed": "#151d1a",
+            "surface-tint": "#25695e",
+            "surface-container-low": "#f2f4f2",
+            "surface-bright": "#f8faf8",
+            "surface-container-lowest": "#ffffff",
+            "tertiary-fixed": "#ffdbd1"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "margin": "1rem",
+            "gutter": "1rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "space-lg": "1rem",
+            "space-md": "0.75rem"
+          },
+          "fontFamily": {
+            "body-lg": ["Plus Jakarta Sans"],
+            "tabular-telemetry": ["JetBrains Mono"],
+            "headline-md": ["Plus Jakarta Sans"],
+            "body-md": ["Plus Jakarta Sans"],
+            "body-sm": ["Plus Jakarta Sans"],
+            "headline-lg": ["Plus Jakarta Sans"]
+          },
+          "fontSize": {
+            "body-lg": ["15px", { "lineHeight": "22px", "fontWeight": "500" }],
+            "tabular-telemetry": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "body-sm": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-lg": ["22px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-warm-alabaster text-on-surface font-body-md text-body-md antialiased min-h-screen flex flex-col pb-24">
+<!-- TopAppBar -->
+<header class="sticky top-0 z-40 bg-linen-surface dark:bg-deep-graphite flex justify-between items-center w-full px-4 py-3">
+<div class="flex items-center gap-2.5">
+<div class="w-9 h-9 rounded-xl bg-mist-sage flex items-center justify-center text-primary dark:text-muted-seafoam-sage">
+<span class="material-symbols-outlined text-[20px]">graphic_eq</span>
+</div>
+<div class="flex flex-col">
+<h1 class="font-headline-md text-headline-md font-semibold text-on-surface dark:text-linen-surface tracking-tight">vert-dl</h1>
+<span class="font-tabular-telemetry text-tabular-telemetry text-on-surface-variant tabular-nums">1 active • 12.4 MB/s</span>
+</div>
+</div>
+<div class="flex items-center gap-1">
+<button aria-label="Toggle theme" class="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-on-surface-variant dark:text-calm-pewter hover:bg-soft-pebble dark:hover:bg-soft-charcoal active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[22px]">dark_mode</span>
+</button>
+<button aria-label="Downloads folder" class="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-on-surface-variant dark:text-calm-pewter hover:bg-soft-pebble dark:hover:bg-soft-charcoal active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[22px]">folder</span>
+</button>
+<button aria-label="Batch add queue" class="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full text-primary dark:text-muted-seafoam-sage hover:bg-soft-pebble dark:hover:bg-soft-charcoal active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[22px]">add_circle</span>
+</button>
+</div>
+</header>
+<!-- Main Content -->
+<main class="flex-1 w-full max-w-2xl mx-auto px-4 pt-3 space-y-3">
+<!-- Filter Bar -->
+<section aria-label="Download filters" class="flex items-center justify-between gap-2 pb-1">
+<div class="flex items-center gap-2 overflow-x-auto no-scrollbar py-1">
+<button class="filter-chip h-8 px-3.5 rounded-full bg-mist-sage text-deep-pine-ink font-body-sm text-body-sm font-medium whitespace-nowrap transition-colors" data-filter="all" type="button">
+          All (3)
+        </button>
+<button class="filter-chip h-8 px-3.5 rounded-full border border-stone-whisper bg-transparent text-on-surface-variant font-body-sm text-body-sm whitespace-nowrap hover:bg-soft-pebble transition-colors" data-filter="active" type="button">
+          Active (1)
+        </button>
+<button class="filter-chip h-8 px-3.5 rounded-full border border-stone-whisper bg-transparent text-on-surface-variant font-body-sm text-body-sm whitespace-nowrap hover:bg-soft-pebble transition-colors" data-filter="completed" type="button">
+          Completed (1)
+        </button>
+<button class="filter-chip h-8 px-3.5 rounded-full border border-stone-whisper bg-transparent text-on-surface-variant font-body-sm text-body-sm whitespace-nowrap hover:bg-soft-pebble transition-colors" data-filter="failed" type="button">
+          Failed (0)
+        </button>
+</div>
+<button class="shrink-0 font-body-sm text-body-sm font-medium text-primary hover:text-primary-container px-2 py-1.5 rounded-lg hover:bg-soft-pebble transition-colors" type="button">
+        Clear done
+      </button>
+</section>
+<!-- Download Transfer List -->
+<section aria-label="Download queue" class="space-y-3">
+<!-- Card 1: Active Download -->
+<article class="transfer-card bg-linen-surface border border-stone-whisper rounded-2xl p-4 space-y-3" data-status="active">
+<div class="flex items-start justify-between gap-3">
+<div class="flex items-start gap-3 min-w-0">
+<div class="w-10 h-10 shrink-0 rounded-xl bg-mist-sage text-deep-pine-ink flex items-center justify-center">
+<span class="material-symbols-outlined text-[22px]">movie</span>
+</div>
+<div class="min-w-0 space-y-1">
+<h2 class="font-body-lg text-body-lg text-on-surface truncate">ambient_field_recordings_4k.mp4</h2>
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-soft-pebble text-on-surface-variant font-tabular-telemetry text-tabular-telemetry">yt-dlp</span>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full border border-stone-whisper text-on-surface-variant font-tabular-telemetry text-tabular-telemetry">4T</span>
+</div>
+</div>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button aria-label="Pause download" class="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-on-surface-variant hover:bg-soft-pebble active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[20px]">pause</span>
+</button>
+<button aria-label="Cancel download" class="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-on-surface-variant hover:bg-soft-pebble active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[20px]">close</span>
+</button>
+</div>
+</div>
+<!-- Segmented Multi-Chunk Progress Bar -->
+<div class="w-full h-1.5 rounded-full bg-soft-pebble overflow-hidden flex gap-0.5 p-0">
+<div class="h-full bg-primary-container rounded-l-full" style="width: 22%"></div>
+<div class="h-full bg-primary-container" style="width: 18%"></div>
+<div class="h-full bg-primary-container" style="width: 11%"></div>
+<div class="h-full bg-primary-container rounded-r-full" style="width: 8%"></div>
+</div>
+<!-- Tabular Monospace Telemetry Row -->
+<div class="flex items-center justify-between font-tabular-telemetry text-tabular-telemetry text-on-surface-variant tabular-nums">
+<span>84.2 MB / 142.0 MB</span>
+<div class="flex items-center gap-3">
+<span class="text-primary font-medium">12.4 MB/s</span>
+<span class="text-on-surface font-medium">59%</span>
+</div>
+</div>
+</article>
+<!-- Card 2: Paused Download -->
+<article class="transfer-card bg-linen-surface border border-stone-whisper rounded-2xl p-4 space-y-3" data-status="paused">
+<div class="flex items-start justify-between gap-3">
+<div class="flex items-start gap-3 min-w-0">
+<div class="w-10 h-10 shrink-0 rounded-xl bg-soft-pebble text-on-surface-variant flex items-center justify-center">
+<span class="material-symbols-outlined text-[22px]">folder_zip</span>
+</div>
+<div class="min-w-0 space-y-1">
+<h2 class="font-body-lg text-body-lg text-on-surface truncate">ffmpeg_presets_pack_v2.zip</h2>
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-soft-pebble text-on-surface-variant font-tabular-telemetry text-tabular-telemetry">Direct</span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-stone-whisper text-warm-amber font-body-sm text-body-sm font-medium">
+                  Paused
+                </span>
+</div>
+</div>
+</div>
+<span class="font-tabular-telemetry text-tabular-telemetry text-on-surface-variant tabular-nums pt-1">42%</span>
+</div>
+<!-- Partial Progress Bar -->
+<div class="w-full h-1.5 rounded-full bg-soft-pebble overflow-hidden">
+<div class="h-full bg-warm-amber rounded-full" style="width: 42%"></div>
+</div>
+<!-- Actions -->
+<div class="flex items-center justify-end gap-2 pt-0.5">
+<button class="min-h-[44px] px-3 rounded-xl border border-stone-whisper text-on-surface font-body-sm text-body-sm font-medium inline-flex items-center gap-1.5 hover:bg-soft-pebble active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">play_arrow</span>
+<span>Resume</span>
+</button>
+<button aria-label="Edit Link" class="min-h-[44px] min-w-[44px] rounded-xl border border-stone-whisper text-on-surface-variant inline-flex items-center justify-center hover:bg-soft-pebble active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">edit</span>
+</button>
+<button aria-label="Delete" class="min-h-[44px] min-w-[44px] rounded-xl border border-stone-whisper text-on-surface-variant inline-flex items-center justify-center hover:bg-soft-pebble active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">delete</span>
+</button>
+</div>
+</article>
+<!-- Card 3: Completed Download -->
+<article class="transfer-card bg-linen-surface border border-stone-whisper rounded-2xl p-4 space-y-3" data-status="completed">
+<div class="flex items-start justify-between gap-3">
+<div class="flex items-start gap-3 min-w-0">
+<div class="w-10 h-10 shrink-0 rounded-xl bg-mist-sage text-calm-sage-success flex items-center justify-center">
+<span class="material-symbols-outlined text-[22px]">music_video</span>
+</div>
+<div class="min-w-0 space-y-1">
+<h2 class="font-body-lg text-body-lg text-on-surface truncate">lofi_synth_session_live.mp4</h2>
+<div class="flex items-center gap-2 flex-wrap">
+<span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-mist-sage text-calm-sage-success font-body-sm text-body-sm font-medium">
+                  Completed
+                </span>
+<span class="font-tabular-telemetry text-tabular-telemetry text-on-surface-variant tabular-nums">68.5 MB</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Actions -->
+<div class="flex items-center justify-between gap-2 pt-1 border-t border-stone-whisper">
+<button class="min-h-[44px] px-3 rounded-xl text-primary font-body-sm text-body-sm font-medium inline-flex items-center gap-1.5 hover:bg-soft-pebble active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">open_in_new</span>
+<span>Open</span>
+</button>
+<div class="flex items-center gap-1">
+<button aria-label="Open folder" class="min-h-[44px] min-w-[44px] rounded-xl text-on-surface-variant inline-flex items-center justify-center hover:bg-soft-pebble active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">folder_open</span>
+</button>
+<button class="min-h-[44px] px-3 rounded-xl text-on-surface-variant font-body-sm text-body-sm font-medium inline-flex items-center gap-1.5 hover:bg-soft-pebble active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">audio_file</span>
+<span>Convert to Audio</span>
+</button>
+<button aria-label="Delete" class="min-h-[44px] min-w-[44px] rounded-xl text-on-surface-variant inline-flex items-center justify-center hover:bg-soft-pebble active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">delete</span>
+</button>
+</div>
+</div>
+</article>
+</section>
+</main>
+<!-- Floating Action Button -->
+<button aria-label="Add new download link" class="fixed bottom-20 right-4 z-40 w-14 h-14 rounded-2xl bg-primary-container text-on-primary flex items-center justify-center active:scale-95 transition-transform duration-150" type="button">
+<span class="material-symbols-outlined text-[26px]">add</span>
+</button>
+<!-- BottomNavBar -->
+<nav aria-label="Primary navigation" class="fixed bottom-0 left-0 w-full z-50 bg-linen-surface dark:bg-elevated-slate flex justify-around items-center px-2 py-2">
+<a aria-current="page" class="flex flex-col items-center justify-center bg-mist-sage dark:bg-deep-pine-tint text-deep-pine-ink dark:text-pale-seafoam-ink rounded-full px-4 py-1.5 min-h-[44px] min-w-[44px] active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[22px]" style="font-variation-settings: 'FILL' 1;">download</span>
+<span class="font-body-sm text-body-sm font-medium">Downloads</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-calm-pewter px-4 py-1.5 rounded-full hover:bg-soft-pebble dark:hover:bg-soft-charcoal min-h-[44px] min-w-[44px] active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[22px]">explore</span>
+<span class="font-body-sm text-body-sm">Browser</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-calm-pewter px-4 py-1.5 rounded-full hover:bg-soft-pebble dark:hover:bg-soft-charcoal min-h-[44px] min-w-[44px] active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[22px]">tune</span>
+<span class="font-body-sm text-body-sm">Converter</span>
+</a>
+<a class="flex flex-col items-center justify-center text-on-surface-variant dark:text-calm-pewter px-4 py-1.5 rounded-full hover:bg-soft-pebble dark:hover:bg-soft-charcoal min-h-[44px] min-w-[44px] active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[22px]">settings</span>
+<span class="font-body-sm text-body-sm">Settings</span>
+</a>
+</nav>
+<script>
+    const filterChips = document.querySelectorAll('.filter-chip');
+    const transferCards = document.querySelectorAll('.transfer-card');
+
+    filterChips.forEach(chip => {
+      chip.addEventListener('click', () => {
+        filterChips.forEach(c => {
+          c.classList.remove('bg-mist-sage', 'text-deep-pine-ink', 'font-medium');
+          c.classList.add('border', 'border-stone-whisper', 'bg-transparent', 'text-on-surface-variant');
+        });
+        chip.classList.remove('border', 'border-stone-whisper', 'bg-transparent', 'text-on-surface-variant');
+        chip.classList.add('bg-mist-sage', 'text-deep-pine-ink', 'font-medium');
+
+        const filter = chip.dataset.filter;
+        transferCards.forEach(card => {
+          if (filter === 'all' || card.dataset.status === filter) {
+            card.style.display = 'block';
+          } else {
+            card.style.display = 'none';
+          }
+        });
+      });
+    });
+  </script>
+</body></html>

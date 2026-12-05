@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "GhostMediaDownloader"
+rootProject.name = "vert-dl"
 include(":app")
