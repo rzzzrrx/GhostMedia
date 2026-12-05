@@ -3285,7 +3285,7 @@ class EngineUnitTest {
 
     @Test
     fun `single video yt-dlp native run excludes intermediate stream files and returns strictly one media file`() = runTest {
-        val context = mockk<Context>(relaxed = true)
+        val context = mockk<android.content.Context>(relaxed = true)
         val tmpDir = Files.createTempDirectory("vertdl_bili_single_output").toFile()
         try {
             val engine = YtDlpEngine(
